@@ -1,41 +1,72 @@
-# Call of Duty 3 on PS5
+<p align="center">
+  <img src="docs/ps5-icon.png" alt="Call of Duty 3 PS5 home-screen icon" width="192">
+</p>
 
-Standalone ReXGlue development project for the Xbox 360 USA/Europe retail single-player disc. It follows the PS5 title and in-place disc mount used by the Dante's Inferno and Tron: Evolution ports.
+# Call of Duty 3 PS5 Port
 
-## Build
+Play the Call of Duty 3 campaign on a homebrew-enabled PS5. The port runs the Xbox 360 game recompiled for the PS5 at up to 4K and 60 fps, with a launcher that plays straight from your own Xbox 360 disc image, mission-to-mission progression, and achievement popups in the game's own style.
 
-From the project folder in Ubuntu or WSL, stage the supported executable revision from your ISO and generate the host sources.
+<p align="center">
+  <img src="docs/launcher.jpg" alt="The Call of Duty 3 Recomp launcher" width="720">
+</p>
 
-```bash
-python3 tools/prepare.py '/path/to/Call of Duty 3 (USA, Europe).iso'
-python3 tools/codegen.py --rexglue /path/to/rexglue
-bash ps5/build.sh
-```
+## Install V1.0
 
-The tested host code generator is ReXGlue 0.10.0.24 at `bd833a2`. The first command verifies the executable hashes and stages the main executable and 15 mission DLLs for the local build. ReXGlue generates each level separately because the Xbox 360 game loads the DLLs into the same guest address range. The PS5 link gives each compiled module its own symbol prefix.
+1. Download `Call.Of.Duty.3.PS5.Port.V1.0.zip` from [GitHub Releases](https://github.com/KongaTime/Call-Of-Duty-3-PS5-Port/releases/tag/v1.0).
+2. Extract the `PPSA90121` folder to `/data/homebrew/` on a PS5 set up to run homebrew. Register the title with ShadowMount+.
+3. Place your Xbox 360 disc ISO in `PPSA90121/dump/`.
+4. Open **Call of Duty 3** on the PS5 and choose **PLAY**. The launcher checks the disc and starts the game. The disc isn't copied: the game reads it directly from `dump/`, so leave the ISO there.
 
-Set `PS5_REXGLUE_TEMPLATE` to a checkout containing commit `c91ff84`, with `PS5_PayloadSDK` and `PS5_Mesa` checkouts beside it for packaging notices. Set `PS5_PAYLOAD_SDK` to the installed Prospero toolchain, `PS5_VULKAN_DIR` to the prepared RADV checkout, and `REXGLUE_SRC` and `REXGLUE_PS5_BUILD` to the Tron-patched ReXGlue checkout and its PS5 build folder. The build uses CMake, Ninja, Python 3.11 or newer, Clang 21, GNU patch, and the SPIRV-Tools command-line tools. It compiles title-local Vulkan runtime sources and generates the 4× resolve-shader variants for CoD3. `COD3_BUILD_DIR` can place the build on a Linux filesystem. `COD3_JOBS` controls parallel compilation.
+The port supports the **Call of Duty 3 (USA, Europe)** Xbox 360 disc (title ID `415607E1`). No title update is needed. A single ISO in `dump/` can have any name. If you keep more than one ISO there, name this one `CallOfDuty3.iso`. If the launcher says the disc isn't the supported release, check that the ISO is a full, unmodified image of that disc.
 
-The files in `game/`, `generated/`, and the resulting development executable are local build products.
+Saves, settings and achievements are kept in `PPSA90121/userdata/`.
 
-## Launch from the ISO
+## Settings
 
-The development title ID is `PPSA90121`. Its title folder is written to `build/ps5/template/dist/PPSA90121/` by default. On a PS5 already set up to run homebrew, add your original supported ISO as `dump/CallOfDuty3.iso` inside the title folder. If `dump/` holds a single ISO, the title also accepts its original filename. Launch the title from your homebrew launcher. The runtime reads from the mounted ISO in place. It writes saves and settings under the title folder.
+Choose **SETTINGS** in the launcher. Up/Down moves, Left/Right or Cross changes a value, and Circle goes back. Your choices are saved and apply when you press **PLAY**.
 
-The Xbox 360 executable is compiled ahead of time. At launch, the runtime validates the disc revision and opens assets and level images directly from the ISO. No separate game-data preparation step is needed on the PS5.
+| Setting | Options |
+|---|---|
+| Resolution | Original (default, the Xbox 360's 1040×624), 1440p, or 4K. 1440p and 4K render the game at 3× and 4× its resolution. |
+| Frame rate | 60 fps (default) or 30 fps. |
 
-The launcher starts before the disc is mounted. Use the D-pad and Cross to select **Play**, **Settings**, or **Exit**, and Circle to go back from Settings. Resolution and frame-rate choices are saved in `userdata/launcher.txt` and applied when you press Play.
+## Features
 
-**Original** keeps the 1040 × 624 gameplay render size. The **1440p** and **4K** options supersample the game's render targets at 3× and 4× on each axis, respectively, using the Vulkan backend's integer draw scale. Their nominal gameplay sizes are 3120 × 1872 and 4160 × 2496 before presentation. **30 FPS** paces swaps every two guest vblanks and **60 FPS** uses the original one-vblank target. Actual frame rate depends on the scene and render scale.
+- **Up to 4K at 60 fps.** Saint-Lô holds about 60 fps at 4K, and Island at 1440p. Briefings and loading screens run at 30 fps.
+- **Plays from your ISO.** Nothing is extracted or copied to the console.
+- **The whole campaign.** Finishing a mission loads the next one, and saves carry your progress.
+- **Smooth play.** Shaders and pipelines are saved as you play and loaded at startup, so places you have been don't stutter the next time.
+- **Achievements** unlock as on the Xbox 360, are saved between sessions, and pop up as a field dispatch with a medal, a typed-out name and an AWARDED stamp, with a snare roll and bugle call of their own.
+- **Skippable briefings.** Press Cross to skip a mission briefing once the level has loaded.
 
-This first build uses ReXGlue's Xenos Vulkan renderer for startup and campaign bring-up. The signed package passed its integrity check. A Linux harness built from the same ReXGlue disc-reader sources read the main executable and all 15 mission DLLs directly from the original ISO and matched their fingerprints against the build inputs.
+The game's light glows are hidden, as is a rain sheet on Island. On the Xbox 360 they are hidden when a wall is in front of them, which the port can't do yet, so they showed through walls. The grass-blade pass is off, which removes streaks that followed the camera.
 
-The PS5 booted directly from the ISO, reached playable Saint-Lô, and wrote a single-player save. Mission transitions and reloading a save still need console verification.
+## Screenshots
 
-The PS5 build disables the grass-blade pass to suppress camera-dependent streaks. The native override follows [Clippy95's Remove Grass patch](https://github.com/xenia-canary/game-patches/blob/main/patches/415607E1%20-%20Call%20Of%20Duty%203.patch.toml) for the supported single-player revision and leaves terrain textures in place.
+<p align="center">
+  <img src="docs/screenshots/truck-ride.jpg" alt="Riding into Saint-Lô in the back of a truck" width="720">
+</p>
+<p align="center">
+  <img src="docs/screenshots/saint-lo-wall.jpg" alt="Taking cover behind a stone wall in Saint-Lô" width="720">
+</p>
+<p align="center">
+  <img src="docs/screenshots/saint-lo-assault.jpg" alt="The assault through Saint-Lô" width="720">
+</p>
+<p align="center">
+  <img src="docs/screenshots/saint-lo-street.jpg" alt="A street on the edge of Saint-Lô" width="720">
+</p>
 
-Press Cross to skip a mission briefing after the level has loaded. The patch unlocks the game's existing skip input at the start of the post-load movie loop. [CoD3Recomp briefing analysis](https://github.com/FrankHUN88453/CoD3Recomp/blob/main/STATUS.md#sound-and-the-films)
+## Build and source
 
-The package includes `cod3.toml` with the Vulkan settings used in the Saint-Lô performance tests. These settings use a 512 MB shared graphics buffer and take effect when the game starts.
+See the [build notes](docs/BUILD.md). The runtime changes are the patches in [ps5/](ps5), applied to copies of ReXGlue's sources at build time. Building needs your own `default.xex` and mission DLLs from the disc to generate the game code; neither game files nor generated code are part of this repository.
 
-The project registers the initially missing indirect targets and uses ReXGlue's native `setjmp` and `longjmp` for the campaign scheduler. Each guest script can run on a host fiber so its native stack stays live when the guest scheduler suspends it. Host smoke tests exercised fiber start, suspension, resume, completion, and cleanup with Linux fibers and the PS5 x64 stack-switch implementation.
+## Credits
+
+- **KongaTime** for the PS5 port and console testing.
+- **The ReXGlue contributors** for the Xbox 360 recompilation tools and runtime. [ReXGlue SDK](https://github.com/rexglue/rexglue-sdk)
+- **mihawk-99 and the Mesa/RADV contributors** for the Vulkan stack that runs the renderer on PS5. [PS5 Vulkan](https://github.com/mihawk-99/PS5_Vulkan)
+- **Clippy95** for the Remove Grass patch the port's grass fix follows. [Xenia Canary game patches](https://github.com/xenia-canary/game-patches/blob/main/patches/415607E1%20-%20Call%20Of%20Duty%203.patch.toml)
+- **FrankHUN88453** for the analysis behind skippable briefings. [CoD3Recomp](https://github.com/FrankHUN88453/CoD3Recomp)
+- **Christian Robertson** for the Roboto font used in the launcher and popups.
+
+Call of Duty is a trademark of Activision Publishing, Inc. This is an unofficial fan project, not affiliated with or endorsed by Activision. You need your own copy of the game: no game files are included.
