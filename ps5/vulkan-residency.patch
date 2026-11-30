@@ -1,0 +1,1087 @@
+--- command_processor.cpp
++++ command_processor.cpp
+@@ -12,6 +12,7 @@
+ #include <algorithm>
+ #include <array>
+ #include <chrono>
++#include <deque>
+ #include <cstdint>
+ #include <cstring>
+ #include <iterator>
+@@ -19,6 +20,7 @@
+ #include <string>
+ #include <string_view>
+ #include <tuple>
++#include <unordered_map>
+ #include <utility>
+ #include <vector>
+ 
+@@ -26,6 +28,7 @@
+ #include <glslang/Public/ShaderLang.h>
+ #include <rex/assert.h>
+ #include <rex/cvar.h>
++#include <rex/chrono/clock.h>
+ #include <rex/dbg.h>
+ #include <rex/platform.h>
+ #include <rex/logging.h>
+@@ -80,6 +83,15 @@
+     .lifecycle(rex::cvar::Lifecycle::kHotReload);
+ 
+ #if REX_PLATFORM_PS5
++REXCVAR_DEFINE_BOOL(cod3_profile_submit, false, "CoD3",
++                    "Log Vulkan recording, submission and blocking fence wait time");
++REXCVAR_DEFINE_BOOL(cod3_occlusion_hidden, false, "CoD3",
++                    "Answer every occlusion query with no visible samples, so the light flares "
++                    "the game hides behind walls never draw (as the Tron port does)");
++REXCVAR_DEFINE_BOOL(cod3_cumulative_occlusion, false, "CoD3",
++                    "Answer occlusion queries as the Xenos does: every ZPD event writes the "
++                    "running count of samples that passed the depth test, counted with host "
++                    "queries and written back once their submission completes");
+ REXCVAR_DEFINE_BOOL(ps5_profile_draw_phases, false, "GPU/Vulkan",
+                     "Sample CPU time spent in Vulkan draw phases");
+ #endif
+@@ -89,6 +101,350 @@
+ namespace {
+ 
+ #if REX_PLATFORM_PS5
++using CoD3GpuPhase = DeferredCommandBuffer::CoD3GpuPhase;
++constexpr size_t kCoD3GpuPhaseCount = size_t(CoD3GpuPhase::kCount);
++
++struct SubmissionTiming {
++  uint64_t window_start_ns = 0;
++  uint64_t replay_ns = 0;
++  uint64_t enqueue_ns = 0;
++  uint64_t fence_ns = 0;
++  uint32_t frames = 0;
++  uint32_t submits = 0;
++  uint32_t fence_waits = 0;
++  uint32_t gpu_samples = 0;
++  double gpu_total_ms = 0;
++  double gpu_worst_ms = 0;
++  std::array<double, kCoD3GpuPhaseCount> phase_total_ms{};
++};
++thread_local SubmissionTiming submission_timing;
++
++// Per render pass GPU time, by render pass key and host extent.
++struct PassProfile {
++  static constexpr uint32_t kMaxKeys = 48;
++  struct Key {
++    uint32_t render_pass = 0;
++    uint32_t width = 0;
++    uint32_t height = 0;
++    bool transfer = false;
++  };
++  std::array<Key, kMaxKeys> keys{};
++  uint32_t key_count = 0;
++  uint32_t overflow = 0;
++  int32_t open = -1;
++  std::array<uint32_t, kMaxKeys> recording_draws{};
++  std::array<double, kMaxKeys> total_ms{};
++  std::array<uint32_t, kMaxKeys> passes{};
++  std::array<uint64_t, kMaxKeys> draws{};
++  uint32_t dropped_markers = 0;
++
++  int32_t Find(uint32_t render_pass, uint32_t width, uint32_t height, bool transfer) {
++    for (uint32_t i = 0; i < key_count; ++i) {
++      const Key& key = keys[i];
++      if (key.render_pass == render_pass && key.width == width && key.height == height &&
++          key.transfer == transfer) {
++        return int32_t(i);
++      }
++    }
++    if (key_count >= kMaxKeys) {
++      ++overflow;
++      return -1;
++    }
++    keys[key_count] = {render_pass, width, height, transfer};
++    return int32_t(key_count++);
++  }
++};
++thread_local PassProfile pass_profile;
++}  // namespace
++
++void CoD3FlushHoistedSharedMemoryUploads(VkCommandBuffer command_buffer,
++                                         const ui::vulkan::VulkanDevice::Functions& dfn);
++void CoD3ReportHoistedSharedMemoryUploads(uint64_t frames);
++
++namespace {
++
++// Who ends render passes: the two return addresses above EndRenderPass.
++struct PassEndCallers {
++  static constexpr uint32_t kMax = 48;
++  struct Entry {
++    uintptr_t caller = 0;
++    uintptr_t caller_caller = 0;
++    uint64_t count = 0;
++  };
++  std::array<Entry, kMax> entries{};
++  uint32_t count = 0;
++  uint64_t other = 0;
++  uint64_t switches = 0;
++  uint64_t frames = 0;
++
++  void Add(uintptr_t caller, uintptr_t caller_caller) {
++    for (uint32_t i = 0; i < count; ++i) {
++      if (entries[i].caller == caller && entries[i].caller_caller == caller_caller) {
++        ++entries[i].count;
++        return;
++      }
++    }
++    if (count >= kMax) {
++      ++other;
++      return;
++    }
++    entries[count++] = {caller, caller_caller, 1};
++  }
++};
++thread_local PassEndCallers pass_end_callers;
++
++struct GpuSubmissionTimer {
++  static constexpr uint32_t kQueryCount = 512;
++  bool attempted = false;
++  bool pending = false;
++  bool recording = false;
++  uint32_t countdown = 0;
++  uint32_t marker_count = 0;
++  std::array<uint32_t, kQueryCount - 2> markers{};
++  double period_ns = 0;
++  uint64_t timestamp_mask = 0;
++  VkQueryPool pool = VK_NULL_HANDLE;
++  PFN_vkDestroyQueryPool destroy = nullptr;
++  PFN_vkCmdResetQueryPool reset = nullptr;
++  PFN_vkCmdWriteTimestamp timestamp = nullptr;
++  PFN_vkGetQueryPoolResults read = nullptr;
++
++  void Initialize(const ui::vulkan::VulkanDevice& device) {
++    attempted = true;
++    const auto& functions = device.vulkan_instance()->functions();
++    uint32_t count = 0;
++    functions.vkGetPhysicalDeviceQueueFamilyProperties(device.physical_device(), &count, nullptr);
++    std::vector<VkQueueFamilyProperties> families(count);
++    functions.vkGetPhysicalDeviceQueueFamilyProperties(device.physical_device(), &count,
++                                                       families.data());
++    const uint32_t family = device.queue_family_graphics_compute();
++    if (family >= count || !families[family].timestampValidBits) return;
++    const uint32_t bits = families[family].timestampValidBits;
++    timestamp_mask = bits >= 64 ? UINT64_MAX : (uint64_t(1) << bits) - 1;
++    VkPhysicalDeviceProperties properties{};
++    functions.vkGetPhysicalDeviceProperties(device.physical_device(), &properties);
++    period_ns = properties.limits.timestampPeriod;
++    const auto load = [&](const char* name) {
++      return functions.vkGetDeviceProcAddr(device.device(), name);
++    };
++    const auto create = reinterpret_cast<PFN_vkCreateQueryPool>(load("vkCreateQueryPool"));
++    destroy = reinterpret_cast<PFN_vkDestroyQueryPool>(load("vkDestroyQueryPool"));
++    reset = reinterpret_cast<PFN_vkCmdResetQueryPool>(load("vkCmdResetQueryPool"));
++    timestamp = reinterpret_cast<PFN_vkCmdWriteTimestamp>(load("vkCmdWriteTimestamp"));
++    read = reinterpret_cast<PFN_vkGetQueryPoolResults>(load("vkGetQueryPoolResults"));
++    if (!create || !destroy || !reset || !timestamp || !read || period_ns <= 0) return;
++    VkQueryPoolCreateInfo info{};
++    info.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO;
++    info.queryType = VK_QUERY_TYPE_TIMESTAMP;
++    info.queryCount = kQueryCount;
++    if (create(device.device(), &info, nullptr, &pool) != VK_SUCCESS) pool = VK_NULL_HANDLE;
++  }
++
++  bool Begin(const ui::vulkan::VulkanDevice& device, VkCommandBuffer commands) {
++    if (!attempted) {
++      Initialize(device);
++      REXGPU_INFO("CoD3 GPU timestamp queries {}", pool ? "available" : "unavailable");
++    }
++    if (!pool || countdown++ % 16) return false;
++    if (pending) {
++      uint64_t ticks[kQueryCount]{};
++      const auto result = read(device.device(), pool, 0, marker_count + 2, sizeof(ticks),
++                               ticks, sizeof(uint64_t), VK_QUERY_RESULT_64_BIT);
++      if (result != VK_SUCCESS) return false;
++      const double ms = double((ticks[1] - ticks[0]) & timestamp_mask) * period_ns * 1e-6;
++      ++submission_timing.gpu_samples;
++      submission_timing.gpu_total_ms += ms;
++      submission_timing.gpu_worst_ms = std::max(submission_timing.gpu_worst_ms, ms);
++      std::array<uint64_t, kCoD3GpuPhaseCount> begins{};
++      std::array<uint64_t, PassProfile::kMaxKeys> pass_begins{};
++      for (uint32_t i = 0; i < marker_count; ++i) {
++        const uint32_t phase = markers[i] / 2;
++        if (phase >= kCoD3GpuPhaseCount) {
++          const uint32_t pass = phase - uint32_t(kCoD3GpuPhaseCount);
++          if (pass >= PassProfile::kMaxKeys) continue;
++          if ((markers[i] & 1) == 0) {
++            pass_begins[pass] = ticks[i + 2];
++          } else if (pass_begins[pass]) {
++            const uint64_t duration = (ticks[i + 2] - pass_begins[pass]) & timestamp_mask;
++            pass_profile.total_ms[pass] += double(duration) * period_ns * 1e-6;
++            ++pass_profile.passes[pass];
++            pass_begins[pass] = 0;
++          }
++          continue;
++        }
++        if ((markers[i] & 1) == 0) {
++          begins[phase] = ticks[i + 2];
++        } else if (begins[phase]) {
++          const uint64_t duration = (ticks[i + 2] - begins[phase]) & timestamp_mask;
++          submission_timing.phase_total_ms[phase] += double(duration) * period_ns * 1e-6;
++          begins[phase] = 0;
++        }
++      }
++      pending = false;
++    }
++    marker_count = 0;
++    recording = true;
++    reset(commands, pool, 0, kQueryCount);
++    timestamp(commands, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, pool, 0);
++    return true;
++  }
++
++  void Marker(VkCommandBuffer commands, uint32_t marker) {
++    if (!recording) return;
++    if (marker_count >= markers.size()) {
++      ++pass_profile.dropped_markers;
++      return;
++    }
++    markers[marker_count] = marker;
++    timestamp(commands, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, pool, marker_count++ + 2);
++  }
++
++  void End(VkCommandBuffer commands) {
++    timestamp(commands, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, pool, 1);
++    recording = false;
++  }
++};
++thread_local GpuSubmissionTimer gpu_submission_timer;
++
++class ScopedCoD3GpuPhase {
++ public:
++  ScopedCoD3GpuPhase(DeferredCommandBuffer& commands, CoD3GpuPhase phase)
++      : commands_(commands), phase_(phase), active_(REXCVAR_GET(cod3_profile_submit)) {
++    if (active_) commands_.CmdCoD3GpuMarker(phase_, true);
++  }
++  ~ScopedCoD3GpuPhase() { End(); }
++  void End() {
++    if (!active_) return;
++    commands_.CmdCoD3GpuMarker(phase_, false);
++    active_ = false;
++  }
++
++ private:
++  DeferredCommandBuffer& commands_;
++  CoD3GpuPhase phase_;
++  bool active_;
++};
++
++void CoD3PassBegin(DeferredCommandBuffer& commands, uint32_t render_pass, VkExtent2D extent,
++                   bool transfer) {
++  if (!REXCVAR_GET(cod3_profile_submit)) return;
++  const int32_t index = pass_profile.Find(render_pass, extent.width, extent.height, transfer);
++  pass_profile.open = index;
++  if (index < 0) return;
++  commands.CmdCoD3GpuMarker(CoD3GpuPhase(uint32_t(kCoD3GpuPhaseCount) + uint32_t(index)), true);
++}
++
++void CoD3PassEnd(DeferredCommandBuffer& commands) {
++  if (pass_profile.open < 0) return;
++  commands.CmdCoD3GpuMarker(
++      CoD3GpuPhase(uint32_t(kCoD3GpuPhaseCount) + uint32_t(pass_profile.open)), false);
++  pass_profile.open = -1;
++}
++
++void CoD3PassDraw() {
++  if (pass_profile.open >= 0) ++pass_profile.recording_draws[pass_profile.open];
++}
++
++// Called once per submission after it is recorded.
++void CoD3PassSubmitted(bool sampled) {
++  auto& profile = pass_profile;
++  for (uint32_t i = 0; i < profile.key_count; ++i) {
++    if (sampled) profile.draws[i] += profile.recording_draws[i];
++    profile.recording_draws[i] = 0;
++  }
++}
++
++void ReportPassEndCallers() {
++  auto& callers = pass_end_callers;
++  if (!callers.frames) return;
++  std::array<uint32_t, PassEndCallers::kMax> order{};
++  uint64_t total = callers.switches + callers.other;
++  for (uint32_t i = 0; i < callers.count; ++i) {
++    order[i] = i;
++    total += callers.entries[i].count;
++  }
++  std::sort(order.begin(), order.begin() + callers.count, [&](uint32_t a, uint32_t b) {
++    return callers.entries[a].count > callers.entries[b].count;
++  });
++  CoD3ReportHoistedSharedMemoryUploads(callers.frames);
++  REXGPU_INFO("CoD3 render pass ends: {:.1f} per frame, {:.1f} switches to another pass, "
++              "{:.1f} untracked; anchor {:016X}",
++              double(total) / callers.frames, double(callers.switches) / callers.frames,
++              double(callers.other) / callers.frames,
++              uintptr_t(reinterpret_cast<const void*>(&ReportPassEndCallers)));
++  for (uint32_t n = 0; n < std::min(callers.count, uint32_t(10)); ++n) {
++    const auto& entry = callers.entries[order[n]];
++    REXGPU_INFO("CoD3 render pass end from {:016X} via {:016X}: {:.1f} per frame",
++                entry.caller, entry.caller_caller, double(entry.count) / callers.frames);
++  }
++  callers = {};
++}
++
++void ReportPassTiming(uint32_t samples) {
++  auto& profile = pass_profile;
++  std::array<uint32_t, PassProfile::kMaxKeys> order{};
++  double sum = 0;
++  for (uint32_t i = 0; i < profile.key_count; ++i) {
++    order[i] = i;
++    sum += profile.total_ms[i];
++  }
++  std::sort(order.begin(), order.begin() + profile.key_count,
++            [&](uint32_t a, uint32_t b) { return profile.total_ms[a] > profile.total_ms[b]; });
++  REXGPU_INFO("CoD3 GPU render passes: {:.2f} ms in {} kinds per sampled submission "
++              "({} kinds over the limit, {} markers dropped)",
++              sum / samples, profile.key_count, profile.overflow, profile.dropped_markers);
++  for (uint32_t n = 0; n < std::min(profile.key_count, uint32_t(14)); ++n) {
++    const uint32_t i = order[n];
++    if (profile.total_ms[i] <= 0) break;
++    const auto& key = profile.keys[i];
++    VulkanRenderTargetCache::RenderPassKey rp;
++    rp.key = key.render_pass;
++    REXGPU_INFO("CoD3 GPU pass {}x{} {} key {:08X} (msaa {}, used {:02X}, depth fmt {}, "
++                "color0 fmt {}): {:.2f} ms, {:.1f} passes, {:.0f} draws per sampled submission",
++                key.width, key.height, key.transfer ? "transfer" : "draw", key.render_pass,
++                1u << uint32_t(rp.msaa_samples), uint32_t(rp.depth_and_color_used),
++                uint32_t(rp.depth_format), uint32_t(rp.color_0_view_format),
++                profile.total_ms[i] / samples, double(profile.passes[i]) / samples,
++                double(profile.draws[i]) / samples);
++  }
++  profile.total_ms = {};
++  profile.passes = {};
++  profile.draws = {};
++  profile.overflow = 0;
++  profile.dropped_markers = 0;
++}
++
++void ReportSubmissionTiming() {
++  auto& timing = submission_timing;
++  ++timing.frames;
++  const uint64_t now = rex::chrono::Clock::host_tick_count_platform();
++  if (!timing.window_start_ns) timing.window_start_ns = now;
++  if (now - timing.window_start_ns < 5'000'000'000) return;
++  const double frame_ns_to_ms = 1e-6 / timing.frames;
++  REXGPU_INFO("CoD3 Vulkan timing: {} frames, {} submits, {} fence waits; "
++              "command recording {:.2f} ms, queue submit {:.2f} ms, blocking fence {:.2f} ms per frame",
++              timing.frames, timing.submits, timing.fence_waits, timing.replay_ns * frame_ns_to_ms,
++              timing.enqueue_ns * frame_ns_to_ms, timing.fence_ns * frame_ns_to_ms);
++  if (timing.gpu_samples) {
++    REXGPU_INFO("CoD3 GPU execution: {} sampled submissions, mean {:.2f} ms, worst {:.2f} ms",
++                timing.gpu_samples, timing.gpu_total_ms / timing.gpu_samples, timing.gpu_worst_ms);
++    REXGPU_INFO("CoD3 GPU passes: resolve {:.2f} ms, swap texture {:.2f} ms, gamma {:.2f} ms "
++                "per sampled submission",
++                timing.phase_total_ms[0] / timing.gpu_samples,
++                timing.phase_total_ms[1] / timing.gpu_samples,
++                timing.phase_total_ms[2] / timing.gpu_samples);
++    const auto mean_ms = [&](CoD3GpuPhase phase) {
++      return timing.phase_total_ms[size_t(phase)] / timing.gpu_samples;
++    };
++    REXGPU_INFO("CoD3 GPU resolve: target dump {:.2f} ms, depth copy {:.2f} ms, "
++                "color copy {:.2f} ms per sampled submission",
++                mean_ms(CoD3GpuPhase::kResolveDump), mean_ms(CoD3GpuPhase::kResolveDepthCopy),
++                mean_ms(CoD3GpuPhase::kResolveColorCopy));
++    ReportPassTiming(timing.gpu_samples);
++  }
++  timing = {now};
++}
++
+ using DrawClock = std::chrono::steady_clock;
+ using DrawMicroseconds = std::chrono::duration<double, std::micro>;
+ 
+@@ -707,8 +1063,12 @@
+     return;
+   }
+   last_vfetch = std::min(last_vfetch, uint32_t(vertex_buffer_states_.size() - 1));
+-  for (uint32_t vfetch_index = first_vfetch; vfetch_index <= last_vfetch; ++vfetch_index) {
+-    InvalidateVertexBufferResidency(vfetch_index);
++  // The fetch range can cover many slots. Clear at most two bitmap words.
++  for (uint32_t word = first_vfetch >> 6; word <= (last_vfetch >> 6); ++word) {
++    const uint32_t first_bit = word == (first_vfetch >> 6) ? first_vfetch & 63 : 0;
++    const uint32_t last_bit = word == (last_vfetch >> 6) ? last_vfetch & 63 : 63;
++    const uint64_t mask = (UINT64_MAX << first_bit) & (UINT64_MAX >> (63 - last_bit));
++    vertex_buffers_in_sync_[word] &= ~mask;
+   }
+ }
+ 
+@@ -718,9 +1078,156 @@
+   pipeline_cache_->InitializeShaderStorage(cache_root, title_id, blocking);
+ }
+ 
++#if REX_PLATFORM_PS5
++// How the game's occlusion queries were answered, logged every 5 seconds.
++struct CoD3OcclusionStats {
++  std::chrono::steady_clock::time_point window{};
++  uint64_t packets = 0, unavailable = 0, begins = 0, ends = 0, zero = 0, nonzero = 0;
++  uint64_t fallback_begin = 0, fallback_end = 0, fallback_mismatch = 0, no_memory = 0;
++  uint64_t max_samples = 0;
++  const char* disabled_reason = nullptr;
++
++  void Report() {
++    const auto now = std::chrono::steady_clock::now();
++    if (window == std::chrono::steady_clock::time_point{}) window = now;
++    if (now - window < std::chrono::seconds(5)) return;
++    if (packets) {
++      REXGPU_INFO("CoD3 occlusion queries: {} packets, {} begun, {} ended ({} with zero samples, "
++                  "{} visible, max {}); fake answers: {} host queries off, {} begin, {} end, "
++                  "{} address mismatch, {} no memory{}{}",
++                  packets, begins, ends, zero, nonzero, max_samples, unavailable, fallback_begin,
++                  fallback_end, fallback_mismatch, no_memory,
++                  disabled_reason ? "; host queries disabled: " : "",
++                  disabled_reason ? disabled_reason : "");
++    }
++    const char* reason = disabled_reason;
++    *this = {};
++    disabled_reason = reason;
++    window = now;
++  }
++};
++CoD3OcclusionStats cod3_occlusion_stats;
++
++// The running sample count behind cod3_cumulative_occlusion. Host queries cover
++// consecutive segments of the command stream: each ZPD event and each
++// submission boundary ends one and starts the next, so every draw is counted.
++// Results are read once their submission completes, then each ZPD event's
++// write gets the count as it stood at that event, in order.
++struct CoD3Zpd {
++  struct Pending {
++    bool is_write;
++    uint32_t value;  // A query index, or the guest address of a write.
++    uint64_t submission;
++  };
++  PFN_vkGetQueryPoolResults get_results = nullptr;
++  bool precise = false;
++  bool segment_active = false;
++  bool restart_needed = false;
++  uint32_t segment_index = 0;
++  uint32_t next_index = 0;
++  uint64_t cumulative = 0;
++  std::deque<Pending> pending;
++
++  void BeginSegment(DeferredCommandBuffer& commands, VkQueryPool pool, uint32_t pool_size) {
++    segment_index = next_index++ % pool_size;
++    commands.CmdVkResetQueryPool(pool, segment_index, 1);
++    commands.CmdVkBeginQuery(pool, segment_index, precise ? VK_QUERY_CONTROL_PRECISE_BIT : 0);
++    segment_active = true;
++    restart_needed = false;
++    ++cod3_occlusion_stats.begins;
++  }
++};
++CoD3Zpd cod3_zpd;
++#endif
++
+ bool VulkanCommandProcessor::ExecutePacketType3_EVENT_WRITE_ZPD(memory::RingBuffer* reader,
+                                                                 uint32_t packet, uint32_t count) {
++#if REX_PLATFORM_PS5
++  ++cod3_occlusion_stats.packets;
++  cod3_occlusion_stats.Report();
++#endif
++#if REX_PLATFORM_PS5
++  if (REXCVAR_GET(cod3_occlusion_hidden)) {
++    // The flares draw through walls whenever a query reports them visible, so
++    // report every query as finished with nothing visible: the counters the
++    // game compares stay equal, and the flare stays hidden.
++    const uint32_t initiator = reader->ReadAndSwap<uint32_t>();
++    WriteRegister(XE_GPU_REG_VGT_EVENT_INITIATOR, initiator & 0x3F);
++    const uint32_t address = register_file_->values[XE_GPU_REG_RB_SAMPLE_COUNT_ADDR];
++    if (auto* counts = memory_->TranslatePhysical<xenos::xe_gpu_depth_sample_counts*>(address)) {
++      std::memset(counts, 0, sizeof(xenos::xe_gpu_depth_sample_counts));
++      ++cod3_occlusion_stats.zero;
++    } else {
++      ++cod3_occlusion_stats.no_memory;
++    }
++    return true;
++  }
++  if (REXCVAR_GET(cod3_cumulative_occlusion) && occlusion_query_pool_ != VK_NULL_HANDLE) {
++    auto& zpd = cod3_zpd;
++    const uint32_t initiator = reader->ReadAndSwap<uint32_t>();
++    WriteRegister(XE_GPU_REG_VGT_EVENT_INITIATOR, initiator & 0x3F);
++    const uint32_t address = register_file_->values[XE_GPU_REG_RB_SAMPLE_COUNT_ADDR];
++    const ui::vulkan::VulkanDevice* device = GetVulkanDevice();
++    if (!zpd.get_results) {
++      zpd.get_results = reinterpret_cast<PFN_vkGetQueryPoolResults>(
++          device->vulkan_instance()->functions().vkGetDeviceProcAddr(device->device(),
++                                                                     "vkGetQueryPoolResults"));
++      zpd.precise = device->properties().occlusionQueryPrecise;
++      REXGPU_INFO("CoD3: counting occlusion samples across ZPD events ({} queries)",
++                  zpd.precise ? "precise" : "imprecise");
++    }
++    // Write back every event whose earlier segments have all completed.
++    const uint64_t completed = GetCompletedSubmission();
++    while (!zpd.pending.empty() && zpd.pending.front().submission <= completed) {
++      const auto item = zpd.pending.front();
++      zpd.pending.pop_front();
++      if (!item.is_write) {
++        uint64_t samples = 0;
++        if (zpd.get_results &&
++            zpd.get_results(device->device(), occlusion_query_pool_, item.value, 1,
++                            sizeof(samples), &samples, sizeof(samples),
++                            VK_QUERY_RESULT_64_BIT) == VK_SUCCESS) {
++          samples = NormalizeOcclusionSamples(samples);
++          zpd.cumulative += samples;
++          ++(samples ? cod3_occlusion_stats.nonzero : cod3_occlusion_stats.zero);
++          cod3_occlusion_stats.max_samples = std::max(cod3_occlusion_stats.max_samples, samples);
++        }
++        continue;
++      }
++      if (auto* counts =
++              memory_->TranslatePhysical<xenos::xe_gpu_depth_sample_counts*>(item.value)) {
++        // The Xenos counters are 32-bit and wrap; the game takes differences.
++        const uint32_t value = uint32_t(zpd.cumulative);
++        counts->Total_A = value;
++        counts->Total_B = 0;
++        counts->ZPass_A = value;
++        counts->ZPass_B = 0;
++        counts->ZFail_A = 0;
++        counts->ZFail_B = 0;
++        counts->StencilFail_A = 0;
++        counts->StencilFail_B = 0;
++        ++cod3_occlusion_stats.ends;
++      } else {
++        ++cod3_occlusion_stats.no_memory;
++      }
++    }
++    if (!BeginSubmission(true)) {
++      return true;
++    }
++    EndRenderPass();
++    if (zpd.segment_active) {
++      deferred_command_buffer_.CmdVkEndQuery(occlusion_query_pool_, zpd.segment_index);
++      zpd.pending.push_back({false, zpd.segment_index, GetCurrentSubmission()});
++    }
++    zpd.pending.push_back({true, address, GetCurrentSubmission()});
++    zpd.BeginSegment(deferred_command_buffer_, occlusion_query_pool_, kMaxOcclusionQueries);
++    return true;
++  }
++#endif
+   if (!REXCVAR_GET(occlusion_query_enable) || !occlusion_query_resources_available_) {
++#if REX_PLATFORM_PS5
++    ++cod3_occlusion_stats.unavailable;
++#endif
+     return CommandProcessor::ExecutePacketType3_EVENT_WRITE_ZPD(reader, packet, count);
+   }
+ 
+@@ -733,6 +1240,10 @@
+   auto* sample_counts =
+       memory_->TranslatePhysical<xenos::xe_gpu_depth_sample_counts*>(sample_count_addr);
+   if (!sample_counts) {
++#if REX_PLATFORM_PS5
++    ++cod3_occlusion_stats.no_memory;
++    cod3_occlusion_stats.disabled_reason = "sample count address not in memory";
++#endif
+     DisableHostOcclusionQueries();
+     return true;
+   }
+@@ -763,24 +1274,52 @@
+   if (!is_end) {
+     if (active_occlusion_query_.valid &&
+         active_occlusion_query_.sample_count_address != sample_count_addr) {
++#if REX_PLATFORM_PS5
++      ++cod3_occlusion_stats.fallback_mismatch;
++      cod3_occlusion_stats.disabled_reason = "a query began while another was open";
++#endif
+       DisableHostOcclusionQueries();
+       return write_fallback_result();
+     }
+     if (!BeginGuestOcclusionQuery(sample_count_addr)) {
++#if REX_PLATFORM_PS5
++      ++cod3_occlusion_stats.fallback_begin;
++#endif
+       return write_fallback_result();
+     }
++#if REX_PLATFORM_PS5
++    ++cod3_occlusion_stats.begins;
++#endif
+     return true;
+   }
+ 
+   if (!active_occlusion_query_.valid ||
+       active_occlusion_query_.sample_count_address != sample_count_addr) {
++#if REX_PLATFORM_PS5
++    ++cod3_occlusion_stats.fallback_mismatch;
++    cod3_occlusion_stats.disabled_reason = active_occlusion_query_.valid
++        ? "a query ended at another address than it began"
++        : "a query ended without one open";
++#endif
+     DisableHostOcclusionQueries();
+     return write_fallback_result();
+   }
+ 
+   if (!EndGuestOcclusionQuery(sample_count_addr)) {
++#if REX_PLATFORM_PS5
++    ++cod3_occlusion_stats.fallback_end;
++#endif
+     return write_fallback_result();
+   }
++#if REX_PLATFORM_PS5
++  ++cod3_occlusion_stats.ends;
++  {
++    const auto* counts = memory_->TranslatePhysical<xenos::xe_gpu_depth_sample_counts*>(sample_count_addr);
++    const uint64_t samples = counts ? uint64_t(uint32_t(counts->ZPass_A)) : 0;
++    ++(samples ? cod3_occlusion_stats.nonzero : cod3_occlusion_stats.zero);
++    cod3_occlusion_stats.max_samples = std::max(cod3_occlusion_stats.max_samples, samples);
++  }
++#endif
+   return true;
+ }
+ 
+@@ -841,6 +1380,12 @@
+   return CompileGlslToSpirvInternal(glslang_stage, source, spirv_out, error_out);
+ }
+ 
++#if REX_PLATFORM_PS5
++void RecordCoD3GpuMarker(VkCommandBuffer commands, uint32_t marker) {
++  gpu_submission_timer.Marker(commands, marker);
++}
++#endif
++
+ bool VulkanCommandProcessor::SetupContext() {
+   if (!CommandProcessor::SetupContext()) {
+     REXGPU_ERROR("Failed to initialize base command processor context");
+@@ -1970,6 +2515,14 @@
+ 
+ void VulkanCommandProcessor::ShutdownContext() {
+   AwaitAllQueueOperationsCompletion();
++#if REX_PLATFORM_PS5
++  if (gpu_submission_timer.pool) {
++    gpu_submission_timer.destroy(GetVulkanDevice()->device(), gpu_submission_timer.pool, nullptr);
++  }
++  gpu_submission_timer = {};
++  submission_timing = {};
++  pass_profile = {};
++#endif
+   InvalidateAllVertexBufferResidency();
+   ShutdownOcclusionQueryResources();
+ 
+@@ -2345,6 +2898,15 @@
+                                        uint32_t frontbuffer_height) {
+   SCOPE_profile_cpu_f("gpu");
+ #if REX_PLATFORM_PS5
++  if (REXCVAR_GET(cod3_profile_submit)) {
++    ++pass_end_callers.frames;
++    if (submission_timing.window_start_ns &&
++        rex::chrono::Clock::host_tick_count_platform() - submission_timing.window_start_ns >=
++            5'000'000'000) {
++      ReportPassEndCallers();
++    }
++    ReportSubmissionTiming();
++  }
+   if (REXCVAR_GET(ps5_profile_draw_phases)) {
+     auto& timing = draw_phase_timing;
+     const auto now = DrawClock::now();
+@@ -2416,9 +2978,15 @@
+   uint32_t frontbuffer_width_unscaled = 0, frontbuffer_height_unscaled = 0;
+   xenos::TextureFormat frontbuffer_format;
+   bool swap_source_needs_rb_swap = false;
++#if REX_PLATFORM_PS5
++  ScopedCoD3GpuPhase swap_texture_phase(deferred_command_buffer_, CoD3GpuPhase::kSwapTexture);
++#endif
+   VkImageView swap_texture_view = texture_cache_->RequestSwapTexture(
+       frontbuffer_width_scaled, frontbuffer_height_scaled, frontbuffer_format,
+       &frontbuffer_width_unscaled, &frontbuffer_height_unscaled, &swap_source_needs_rb_swap);
++#if REX_PLATFORM_PS5
++  swap_texture_phase.End();
++#endif
+   if (swap_texture_view == VK_NULL_HANDLE) {
+     REXGPU_ERROR("XELOG_GPU PRESENT: swap_texture_view=NULL");
+     return;
+@@ -2528,6 +3096,9 @@
+           return false;
+         }
+ 
++#if REX_PLATFORM_PS5
++        ScopedCoD3GpuPhase gamma_phase(deferred_command_buffer_, CoD3GpuPhase::kGamma);
++#endif
+         auto& vulkan_context =
+             static_cast<ui::vulkan::VulkanPresenter::VulkanGuestOutputRefreshContext&>(context);
+         uint64_t guest_output_image_version = vulkan_context.image_version();
+@@ -3036,6 +3607,7 @@
+         // (TheSimpsonsGame-PS5-Builder, LoZazaMastro and contributors,
+         // tools/rexglue-sdk/src/graphics/vulkan/command_processor.cpp at
+         // 59e7086, BSD 3-Clause License, see LICENSE).
++        gamma_phase.End();
+         return EndSubmission(true);
+ #else
+         EndSubmission(true);
+@@ -3232,11 +3804,19 @@
+       deferred_command_buffer_.CmdVkEndRenderPass();
+     }
+     in_render_pass_ = false;
++#if REX_PLATFORM_PS5
++    CoD3PassEnd(deferred_command_buffer_);
++    if (REXCVAR_GET(cod3_profile_submit)) ++pass_end_callers.switches;
++#endif
+   }
+ 
+   current_render_pass_ = use_dynamic_rendering ? VK_NULL_HANDLE : render_pass;
+   current_framebuffer_ = framebuffer;
+ 
++#if REX_PLATFORM_PS5
++  CoD3PassBegin(deferred_command_buffer_, render_target_cache_->last_update_render_pass_key().key,
++                framebuffer->host_extent, false);
++#endif
+   if (use_dynamic_rendering) {
+     VkRenderingAttachmentInfo color_attachments[xenos::kMaxColorRenderTargets];
+     VkRenderingAttachmentInfo depth_attachment;
+@@ -3306,11 +3886,19 @@
+       deferred_command_buffer_.CmdVkEndRenderPass();
+     }
+     in_render_pass_ = false;
++#if REX_PLATFORM_PS5
++    CoD3PassEnd(deferred_command_buffer_);
++    if (REXCVAR_GET(cod3_profile_submit)) ++pass_end_callers.switches;
++#endif
+   }
+ 
+   current_render_pass_ = use_dynamic_rendering ? VK_NULL_HANDLE : render_pass;
+   current_framebuffer_ = framebuffer;
+ 
++#if REX_PLATFORM_PS5
++  CoD3PassBegin(deferred_command_buffer_, transfer_dest_is_depth ? 1u : 0u,
++                framebuffer->host_extent, true);
++#endif
+   if (use_dynamic_rendering) {
+     VkRenderingAttachmentInfo color_attachment = {};
+     VkRenderingAttachmentInfo depth_attachment = {};
+@@ -3377,11 +3965,20 @@
+   if (!in_render_pass_) {
+     return;
+   }
++#if REX_PLATFORM_PS5
++  if (REXCVAR_GET(cod3_profile_submit)) {
++    pass_end_callers.Add(uintptr_t(__builtin_return_address(0)),
++                         uintptr_t(__builtin_return_address(1)));
++  }
++#endif
+   if (current_render_pass_ == VK_NULL_HANDLE) {
+     deferred_command_buffer_.CmdVkEndRendering();
+   } else {
+     deferred_command_buffer_.CmdVkEndRenderPass();
+   }
++#if REX_PLATFORM_PS5
++  CoD3PassEnd(deferred_command_buffer_);
++#endif
+   current_render_pass_ = VK_NULL_HANDLE;
+   current_framebuffer_ = nullptr;
+   in_render_pass_ = false;
+@@ -3706,6 +4303,143 @@
+   return pipeline_cache_->LoadShader(shader_type, host_address, dword_count);
+ }
+ 
++#if REX_PLATFORM_PS5
++REXCVAR_DEFINE_STRING(cod3_skip_shaders, "", "CoD3",
++                      "Comma-separated vertex or pixel shader hashes (hex) whose draws are "
++                      "skipped, to hide effects that draw wrongly. A hash ending in + skips "
++                      "only its additive draws (destination blend one)");
++REXCVAR_DEFINE_BOOL(cod3_log_blend_draws, false, "CoD3",
++                    "Every 5 seconds, log the blended draws grouped by shader pair and state");
++
++namespace {
++// Blended draws grouped by shaders and state, to find the ones an effect uses.
++struct CoD3DrawLog {
++  struct Entry {
++    uint64_t vs = 0, ps = 0;
++    uint32_t blend = 0, depth = 0, color_info = 0, surface_info = 0, depth_info = 0;
++    uint32_t textures = 0, tex_format = 0, tex_width = 0, tex_height = 0, tex_base = 0;
++    uint32_t tex_sign = 0, color_mask = 0;
++    uint64_t draws = 0, indices = 0;
++  };
++  std::unordered_map<uint64_t, Entry> entries;
++  std::chrono::steady_clock::time_point window{};
++  std::string skip_source;
++  struct Skip {
++    uint64_t hash;
++    bool additive_only;
++  };
++  std::vector<Skip> skip;
++  uint64_t skipped = 0;
++};
++CoD3DrawLog cod3_draw_log;
++
++void CoD3ParseSkipList(const std::string& source) {
++  auto& log = cod3_draw_log;
++  log.skip_source = source;
++  log.skip.clear();
++  size_t start = 0;
++  while (start < source.size()) {
++    size_t end = source.find(',', start);
++    if (end == std::string::npos) end = source.size();
++    std::string item = source.substr(start, end - start);
++    item.erase(std::remove_if(item.begin(), item.end(), [](char c) { return c == ' '; }),
++               item.end());
++    if (!item.empty()) {
++      const bool additive_only = item.back() == '+';
++      if (additive_only) item.pop_back();
++      log.skip.push_back({std::strtoull(item.c_str(), nullptr, 16), additive_only});
++    }
++    start = end + 1;
++  }
++  REXGPU_INFO("CoD3: skipping draws of {} shader(s): {}", log.skip.size(), source);
++}
++
++// Returns true when the draw is skipped.
++bool CoD3FilterDraw(const RegisterFile& regs, const Shader& vs, const Shader* ps,
++                    reg::RB_DEPTHCONTROL depth, uint32_t index_count) {
++  auto& log = cod3_draw_log;
++  const auto& skip_source = REXCVAR_GET(cod3_skip_shaders);
++  if (skip_source != log.skip_source) {
++    CoD3ParseSkipList(skip_source);
++  }
++  const uint64_t vs_hash = vs.ucode_data_hash();
++  const uint64_t ps_hash = ps ? ps->ucode_data_hash() : 0;
++  const uint32_t blend = regs.values[XE_GPU_REG_RB_BLENDCONTROL0];
++  const auto blend_control = reg::RB_BLENDCONTROL{blend};
++  if (!log.skip.empty()) {
++    const bool additive = blend_control.color_destblend == xenos::BlendFactor::kOne;
++    for (const auto& skip : log.skip) {
++      if ((skip.hash == vs_hash || (ps && skip.hash == ps_hash)) &&
++          (!skip.additive_only || additive)) {
++        ++log.skipped;
++        return true;
++      }
++    }
++  }
++  if (!REXCVAR_GET(cod3_log_blend_draws)) {
++    return false;
++  }
++  if (ps && blend_control.color_destblend != xenos::BlendFactor::kZero) {
++    const uint32_t depth_bits = depth.value & 0x7F;  // stencil, z, z write, z func
++    uint32_t textures = uint32_t(ps->texture_bindings().size());
++    xenos::xe_gpu_texture_fetch_t fetch{};
++    if (textures) {
++      fetch = regs.GetTextureFetch(ps->texture_bindings()[0].fetch_constant);
++    }
++    const uint64_t key = (vs_hash * 0x9E3779B97F4A7C15ull) ^ (ps_hash * 0xC2B2AE3D27D4EB4Full) ^
++                         (uint64_t(blend) << 7) ^ depth_bits ^
++                         (uint64_t(fetch.dword_1 & 0x3F) << 40) ^
++                         (uint64_t(fetch.dword_2) * 0x165667B19E3779F9ull);
++    auto& entry = log.entries[key];
++    entry.textures = textures;
++    entry.tex_format = uint32_t(fetch.format);
++    entry.tex_width = fetch.size_2d.width + 1;
++    entry.tex_height = fetch.size_2d.height + 1;
++    entry.tex_base = fetch.base_address << 12;
++    entry.tex_sign = fetch.dword_0 & 0x3FC;
++    entry.color_mask = regs.values[XE_GPU_REG_RB_COLOR_MASK] & 0xF;
++    entry.vs = vs_hash;
++    entry.ps = ps_hash;
++    entry.blend = blend;
++    entry.depth = depth_bits;
++    entry.color_info = regs.values[XE_GPU_REG_RB_COLOR_INFO];
++    entry.surface_info = regs.values[XE_GPU_REG_RB_SURFACE_INFO];
++    entry.depth_info = regs.values[XE_GPU_REG_RB_DEPTH_INFO];
++    ++entry.draws;
++    entry.indices += index_count;
++  }
++  const auto now = std::chrono::steady_clock::now();
++  if (log.window == std::chrono::steady_clock::time_point{}) log.window = now;
++  if (now - log.window >= std::chrono::seconds(5)) {
++    std::vector<CoD3DrawLog::Entry> sorted;
++    sorted.reserve(log.entries.size());
++    for (const auto& [key, entry] : log.entries) sorted.push_back(entry);
++    std::sort(sorted.begin(), sorted.end(),
++              [](const auto& a, const auto& b) { return a.draws > b.draws; });
++    REXGPU_INFO("CoD3 blended draws: {} groups, {} draws skipped", sorted.size(), log.skipped);
++    const size_t shown = std::min<size_t>(sorted.size(), 80);
++    for (size_t i = 0; i < shown; ++i) {
++      const auto& e = sorted[i];
++      const auto b = reg::RB_BLENDCONTROL{e.blend};
++      REXGPU_INFO("  vs {:016X} ps {:016X} draws {} indices/draw {} blend src {} dst {} op {} "
++                  "z {} zwrite {} zfunc {} stencil {} rt {:08X} surface {:08X} depth {:08X} "
++                  "mask {:X} tex {} fmt {} {}x{} at {:08X} sign {:03X}",
++                  e.vs, e.ps, e.draws, e.draws ? e.indices / e.draws : 0,
++                  uint32_t(b.color_srcblend), uint32_t(b.color_destblend),
++                  uint32_t(b.color_comb_fcn), (e.depth >> 1) & 1, (e.depth >> 2) & 1,
++                  (e.depth >> 4) & 7, e.depth & 1, e.color_info, e.surface_info,
++                  e.depth_info, e.color_mask, e.textures, e.tex_format, e.tex_width,
++                  e.tex_height, e.tex_base, e.tex_sign);
++    }
++    log.entries.clear();
++    log.skipped = 0;
++    log.window = now;
++  }
++  return false;
++}
++}  // namespace
++#endif
++
+ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t index_count,
+                                        IndexBufferInfo* index_buffer_info,
+                                        bool major_mode_explicit) {
+@@ -3805,6 +4539,11 @@
+     draw_util::AddMemExportRanges(regs, *pixel_shader, memexport_ranges_);
+   }
+   reg::RB_DEPTHCONTROL normalized_depth_control = draw_util::GetNormalizedDepthControl(regs);
++#if REX_PLATFORM_PS5
++  if (CoD3FilterDraw(regs, *vertex_shader, pixel_shader, normalized_depth_control, index_count)) {
++    return true;
++  }
++#endif
+ 
+   uint32_t ps_param_gen_pos = UINT32_MAX;
+   uint32_t interpolator_mask =
+@@ -4133,15 +4872,13 @@
+   // Ensure vertex buffers are resident.
+   const Shader::ConstantRegisterMap& constant_map_vertex = vertex_shader->constant_register_map();
+   for (uint32_t i = 0; i < rex::countof(constant_map_vertex.vertex_fetch_bitmap); ++i) {
+-    uint32_t vfetch_bits_remaining = constant_map_vertex.vertex_fetch_bitmap[i];
++    const uint32_t synced = uint32_t(vertex_buffers_in_sync_[i >> 1] >> ((i & 1) * 32));
++    uint32_t vfetch_bits_remaining = constant_map_vertex.vertex_fetch_bitmap[i] & ~synced;
+     uint32_t j;
+     while (rex::bit_scan_forward(vfetch_bits_remaining, &j)) {
+       vfetch_bits_remaining &= ~(uint32_t(1) << j);
+       uint32_t vfetch_index = i * 32 + j;
+       uint64_t vfetch_bit = uint64_t(1) << (vfetch_index & 63);
+-      if (vertex_buffers_in_sync_[vfetch_index >> 6] & vfetch_bit) {
+-        continue;
+-      }
+       xenos::xe_gpu_vertex_fetch_t vfetch_constant = regs.GetVertexFetch(vfetch_index);
+       switch (vfetch_constant.type) {
+         case xenos::FetchConstantType::kVertex:
+@@ -4167,7 +4904,13 @@
+         vertex_buffers_in_sync_[vfetch_index >> 6] |= vfetch_bit;
+         continue;
+       }
+-      if (!shared_memory_->RequestRange(vfetch_constant.address << 2, vfetch_constant.size << 2)) {
++      const uint32_t address = vfetch_constant.address << 2;
++      const uint32_t size = vfetch_constant.size << 2;
++      bool resident = false;
++#if REX_PLATFORM_PS5
++      resident = shared_memory_->TryUseResidentRange(address, size);
++#endif
++      if (!resident && !shared_memory_->RequestRange(address, size)) {
+         REXGPU_ERROR(
+             "Failed to request vertex buffer at 0x{:08X} (size {}) in the shared "
+             "memory",
+@@ -4286,6 +5029,9 @@
+           PrimitiveProcessor::ProcessedIndexBufferType::kNone ||
+       shader_32bit_index_dma) {
+     deferred_command_buffer_.CmdVkDraw(primitive_processing_result.host_draw_vertex_count, 1, 0, 0);
++#if REX_PLATFORM_PS5
++    CoD3PassDraw();
++#endif
+   } else {
+     std::pair<VkBuffer, VkDeviceSize> index_buffer;
+     switch (primitive_processing_result.index_buffer_type) {
+@@ -4318,6 +5064,9 @@
+             : VK_INDEX_TYPE_UINT32);
+     deferred_command_buffer_.CmdVkDrawIndexed(primitive_processing_result.host_draw_vertex_count, 1,
+                                               0, 0, 0);
++#if REX_PLATFORM_PS5
++    CoD3PassDraw();
++#endif
+   }
+ 
+ #if REX_PLATFORM_PS5
+@@ -4559,6 +5308,9 @@
+     return false;
+   }
+ 
++#if REX_PLATFORM_PS5
++  ScopedCoD3GpuPhase resolve_phase(deferred_command_buffer_, CoD3GpuPhase::kResolve);
++#endif
+   ReadbackResolveMode readback_mode = GetReadbackResolveMode(REXCVAR_GET(vulkan_readback_resolve));
+   if (readback_mode == ReadbackResolveMode::kDisabled &&
+       !REXCVAR_GET(dante_small_resolve_readback)) {
+@@ -5151,9 +5903,19 @@
+     // defined by vkQueueSubmit additionally include in the first
+     // synchronization scope all commands that occur earlier in submission
+     // order."
++#if REX_PLATFORM_PS5
++    const bool profile_submit = REXCVAR_GET(cod3_profile_submit);
++    const uint64_t fence_start = profile_submit ? rex::chrono::Clock::host_tick_count_platform() : 0;
++#endif
+     VkResult wait_result =
+         dfn.vkWaitForFences(device, uint32_t(await_submission - submission_completed_),
+                             submissions_in_flight_fences_.data(), VK_TRUE, UINT64_MAX);
++#if REX_PLATFORM_PS5
++    if (profile_submit) {
++      submission_timing.fence_ns += rex::chrono::Clock::host_tick_count_platform() - fence_start;
++      ++submission_timing.fence_waits;
++    }
++#endif
+     if (wait_result == VK_SUCCESS) {
+       fences_awaited += await_submission - submission_completed_;
+     } else {
+@@ -5317,6 +6079,11 @@
+     // the end of the submission (when async pipeline object creation requests
+     // are fulfilled).
+     deferred_command_buffer_.Reset();
++#if REX_PLATFORM_PS5
++    if (cod3_zpd.restart_needed && occlusion_query_pool_ != VK_NULL_HANDLE) {
++      cod3_zpd.BeginSegment(deferred_command_buffer_, occlusion_query_pool_, kMaxOcclusionQueries);
++    }
++#endif
+ 
+     // Reset cached state of the command buffer.
+     dynamic_viewport_update_needed_ = true;
+@@ -5550,6 +6317,14 @@
+     }
+ 
+     SubmitBarriers(true);
++#if REX_PLATFORM_PS5
++    if (cod3_zpd.segment_active && occlusion_query_pool_ != VK_NULL_HANDLE) {
++      deferred_command_buffer_.CmdVkEndQuery(occlusion_query_pool_, cod3_zpd.segment_index);
++      cod3_zpd.pending.push_back({false, cod3_zpd.segment_index, GetCurrentSubmission()});
++      cod3_zpd.segment_active = false;
++      cod3_zpd.restart_needed = true;
++    }
++#endif
+ 
+     assert_false(command_buffers_writable_.empty());
+     CommandBuffer command_buffer = command_buffers_writable_.back();
+@@ -5566,7 +6341,21 @@
+       REXGPU_ERROR("Failed to begin a Vulkan command buffer");
+       return false;
+     }
++#if REX_PLATFORM_PS5
++    const bool profile_submit = REXCVAR_GET(cod3_profile_submit);
++    const bool timestamp_sample = profile_submit &&
++        gpu_submission_timer.Begin(*vulkan_device, command_buffer.buffer);
++    const uint64_t replay_start = profile_submit ? rex::chrono::Clock::host_tick_count_platform() : 0;
++    CoD3FlushHoistedSharedMemoryUploads(command_buffer.buffer, dfn);
++#endif
+     deferred_command_buffer_.Execute(command_buffer.buffer);
++#if REX_PLATFORM_PS5
++    if (profile_submit) {
++      submission_timing.replay_ns += rex::chrono::Clock::host_tick_count_platform() - replay_start;
++    }
++    if (timestamp_sample) gpu_submission_timer.End(command_buffer.buffer);
++    if (profile_submit) CoD3PassSubmitted(timestamp_sample);
++#endif
+     if (dfn.vkEndCommandBuffer(command_buffer.buffer) != VK_SUCCESS) {
+       REXGPU_ERROR("Failed to end a Vulkan command buffer");
+       return false;
+@@ -5595,11 +6384,20 @@
+       return false;
+     }
+     VkResult submit_result;
++#if REX_PLATFORM_PS5
++    const uint64_t enqueue_start = profile_submit ? rex::chrono::Clock::host_tick_count_platform() : 0;
++#endif
+     {
+       ui::vulkan::VulkanDevice::Queue::Acquisition queue_acquisition =
+           vulkan_device->AcquireQueue(vulkan_device->queue_family_graphics_compute(), 0);
+       submit_result = dfn.vkQueueSubmit(queue_acquisition.queue(), 1, &submit_info, fence);
+     }
++#if REX_PLATFORM_PS5
++    if (profile_submit) {
++      submission_timing.enqueue_ns += rex::chrono::Clock::host_tick_count_platform() - enqueue_start;
++      ++submission_timing.submits;
++    }
++#endif
+     if (submit_result != VK_SUCCESS) {
+       REXGPU_ERROR("Failed to submit a Vulkan command buffer");
+       if (submit_result == VK_ERROR_DEVICE_LOST && !device_lost_) {
+@@ -5610,6 +6408,9 @@
+       }
+       return false;
+     }
++#if REX_PLATFORM_PS5
++    if (timestamp_sample) gpu_submission_timer.pending = true;
++#endif
+     uint64_t submission_current = GetCurrentSubmission();
+     current_submission_wait_stage_masks_.clear();
+     for (VkSemaphore semaphore : current_submission_wait_semaphores_) {

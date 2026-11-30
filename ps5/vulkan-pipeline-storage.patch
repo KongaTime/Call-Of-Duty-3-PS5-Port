@@ -1,0 +1,59 @@
+--- pipeline_cache.cpp
++++ pipeline_cache.cpp
+@@ -9,6 +9,8 @@
+  * @modified    Tom Clay, 2026 - Adapted for ReXGlue runtime
+  */
+ 
++#include <cerrno>
++#include <cstdio>
+ #include <algorithm>
+ #include <array>
+ #include <atomic>
+@@ -832,6 +834,22 @@
+            pipeline_storage_file_);
+   }
+ 
++#if REX_PLATFORM_PS5
++  // Every storage file was last read, and the PS5's C library may drop writes
++  // to an update stream unless its position is set between a read and a write,
++  // so the pipelines the title builds were never saved. Move each file to its
++  // end before the writer thread appends to it.
++  for (FILE* file : {pipeline_storage_file_, shader_storage_file_, spv_storage_file_}) {
++    if (file) {
++      fflush(file);
++      std::fseek(file, 0, SEEK_END);
++    }
++  }
++  REXGPU_INFO("CoD3: pipeline storage holds {} descriptions; new ones are appended at byte {}",
++              pipeline_stored_descriptions.size(),
++              pipeline_storage_file_ ? rex::filesystem::Tell(pipeline_storage_file_) : -1);
++#endif
++
+   shader_storage_cache_root_ = cache_root;
+   shader_storage_title_id_ = title_id;
+ 
+@@ -3952,7 +3970,24 @@
+ 
+     if (write_pipeline) {
+       assert_not_null(pipeline_storage_file_);
++#if REX_PLATFORM_PS5
++      // Saved at once: the title may be closed from the console at any time,
++      // which would lose anything still buffered.
++      static uint64_t cod3_pipelines_saved = 0;
++      static bool cod3_pipeline_save_failed = false;
++      if (fwrite(&pipeline_description, sizeof(pipeline_description), 1,
++                 pipeline_storage_file_) != 1 ||
++          fflush(pipeline_storage_file_)) {
++        if (!cod3_pipeline_save_failed) {
++          cod3_pipeline_save_failed = true;
++          REXGPU_ERROR("CoD3: saving a pipeline description failed (errno {})", errno);
++        }
++      } else if ((++cod3_pipelines_saved & (cod3_pipelines_saved - 1)) == 0) {
++        REXGPU_INFO("CoD3: {} new pipeline descriptions saved", cod3_pipelines_saved);
++      }
++#else
+       fwrite(&pipeline_description, sizeof(pipeline_description), 1, pipeline_storage_file_);
++#endif
+     }
+ 
+     if (!spv_record.empty() && spv_storage_file_) {

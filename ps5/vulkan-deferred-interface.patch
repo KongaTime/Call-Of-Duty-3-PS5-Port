@@ -1,0 +1,29 @@
+--- deferred_command_buffer.h
++++ deferred_command_buffer.h
+@@ -30,6 +30,16 @@
+ 
+   void Reset();
+   void Execute(VkCommandBuffer command_buffer);
++
++#if REX_PLATFORM_PS5
++  enum class CoD3GpuPhase : uint32_t {
++    kResolve, kSwapTexture, kGamma, kResolveDump, kResolveDepthCopy, kResolveColorCopy, kCount
++  };
++  void CmdCoD3GpuMarker(CoD3GpuPhase phase, bool begin) {
++    auto* marker = static_cast<uint32_t*>(WriteCommand(Command::kCoD3GpuMarker, sizeof(uint32_t)));
++    *marker = uint32_t(phase) * 2 + uint32_t(!begin);
++  }
++#endif
+ 
+   // render_pass_begin->pNext of all barriers must be null.
+   void CmdVkBeginRenderPass(const VkRenderPassBeginInfo* render_pass_begin,
+@@ -381,6 +391,9 @@
+     kVkSetStencilReference,
+     kVkSetStencilWriteMask,
+     kVkSetViewport,
++#if REX_PLATFORM_PS5
++    kCoD3GpuMarker,
++#endif
+   };
+ 
+   struct CommandHeader {

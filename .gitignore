@@ -1,0 +1,17 @@
+/game/
+/generated/
+/build/
+/dist/
+/private/
+*.local
+__pycache__/
+*.pyc
+*.iso
+*.7z
+*.xex
+*.xexp
+*.dll
+*.elf
+*.bin
+*.prx
+*.log

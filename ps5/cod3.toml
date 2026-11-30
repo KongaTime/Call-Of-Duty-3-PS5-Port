@@ -1,0 +1,10 @@
+# Vulkan settings used by the PS5 build in Saint-Lô.
+prospero_poll_gpu_wait_progress = true
+cod3_skip_flip_pending_wait = true
+cod3_hoist_shared_memory_uploads = true
+cod3_occlusion_hidden = true
+prospero_reuse_texture_descriptors = true
+ps5_fast_index_residency = true
+vulkan_sparse_shared_memory = false
+vulkan_submit_on_primary_buffer_end = false
+cod3_skip_shaders = "8356D96B00DE9DED+,C9AB02172C3C1C0F+,9563384AB67EE6F7+,9567C79307ACC6F5+,B8709E700697B204+,14997E3ECCF3DB8F,20607E403A1DB983"

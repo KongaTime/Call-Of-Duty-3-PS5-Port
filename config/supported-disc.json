@@ -1,0 +1,69 @@
+{
+  "description": "Call of Duty 3 Xbox 360 USA/Europe retail disc; no title update",
+  "executables": {
+    "default.xex": {
+      "size": 7254016,
+      "sha256": "2944eec7d1231ad6798b5f9f8adf8855f5e489296b22eab45b27a577cee23692"
+    },
+    "sp/credits/credits.dll": {
+      "size": 1970176,
+      "sha256": "3aed2b31e6ea021d68f7bf35ffb12160908c11ad4e5f82bd45a33dddc63c2c7b"
+    },
+    "sp/chambois/chambois.dll": {
+      "size": 2297856,
+      "sha256": "09afac8df9109b1aa6212b6791d3e84d9b48b0c02581ed431d009a87a1ed070d"
+    },
+    "sp/forest/forest.dll": {
+      "size": 2166784,
+      "sha256": "b883acb4da1b7e2bfbe6450207aaca53deb094e48d5cf34b675425320a7c7606"
+    },
+    "sp/falaise/falaise.dll": {
+      "size": 2232320,
+      "sha256": "3c025b9ecad3c33d5f1f526e80e3eeb4ab2a5bf3bb3e1c9b21466569b0b02556"
+    },
+    "sp/crssrds/crssrds.dll": {
+      "size": 2330624,
+      "sha256": "cca5ff674d8358f41ac8376f624697f5b01531ed40d05082b9ec191c3271595d"
+    },
+    "sp/blkbrn/blkbrn.dll": {
+      "size": 2166784,
+      "sha256": "0edd8d3761f14ef829028b31c35ebddd4067baa14618069e0dad0ea0d579c513"
+    },
+    "sp/fuelplnt/fuelplnt.dll": {
+      "size": 2166784,
+      "sha256": "a38e57f773abd2fc3e355631a4e725a91fcc023aca872a99286e23302a62bf57"
+    },
+    "sp/island/island.dll": {
+      "size": 2330624,
+      "sha256": "679a5b58552abce1f8edd80499a56f1ca4480e285734dc2719528400d8cd4a35"
+    },
+    "sp/hostage/hostage.dll": {
+      "size": 2265088,
+      "sha256": "0bb88a229d221031ea77a9b30b8ec8fd000cdbf1e057fda8e46a41d65fd6829b"
+    },
+    "sp/mayenne/mayenne.dll": {
+      "size": 2232320,
+      "sha256": "48a4c1916e5130467b639286eaf8ad1ae7b58511e0ae44036753089ca9f73c4a"
+    },
+    "sp/mace2/mace2.dll": {
+      "size": 2494464,
+      "sha256": "12839a27ca81159db009d61306260d579f233e22e69cbad81701021e070a432f"
+    },
+    "sp/stbert/stbert.dll": {
+      "size": 2199552,
+      "sha256": "6b294583e22eed4b8675e29cac1e712179f40222a52720efa1a81707a8ff5e5a"
+    },
+    "sp/saint_lo/saint_lo.dll": {
+      "size": 2396160,
+      "sha256": "49e38a116b8f3c5e81c5206fd461496a6da518cf9427843b38f2cad33910ef2b"
+    },
+    "sp/nightd/nightd.dll": {
+      "size": 2166784,
+      "sha256": "ae2f69d2446fed315f298114bddb3cbfc2ca79d631497f8254b974faf79177da"
+    },
+    "sp/laison/laison.dll": {
+      "size": 2265088,
+      "sha256": "cbb29c149839dbd9787d8acf9beeb2b802e9298212cdfa821cfd6621a31e7de3"
+    }
+  }
+}

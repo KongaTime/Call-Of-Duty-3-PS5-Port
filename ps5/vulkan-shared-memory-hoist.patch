@@ -1,0 +1,221 @@
+--- shared_memory.cpp
++++ shared_memory.cpp
+@@ -30,10 +30,141 @@
+ 
+ #if REX_PLATFORM_PS5
+ REXCVAR_DECLARE(bool, ps5_profile_residency_pages);
++REXCVAR_DEFINE_BOOL(cod3_hoist_shared_memory_uploads, false, "CoD3",
++                    "Copy guest memory uploads at the start of the submission when nothing "
++                    "recorded before them reads or writes their pages, instead of ending the "
++                    "render pass for each upload")
++    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
++
++namespace rex::graphics {
++extern void (*g_shared_memory_read_hook)(const std::pair<uint32_t, uint32_t>* ranges,
++                                         size_t count);
++}
+ #endif
+ 
+ namespace rex::graphics::vulkan {
+ 
++namespace {
++
++// Pages that the commands recorded in the current submission may read or
++// write. An upload of pages outside this set can move to the submission's start.
++struct CoD3SubmissionPages {
++  uint32_t page_size_log2 = 12;
++  std::vector<uint64_t> bits;
++  std::vector<uint32_t> touched_words;
++  bool all = false;
++
++  void Mark(uint64_t start, uint64_t length) {
++    if (!length) return;
++    if (bits.empty()) bits.resize((uint64_t(SharedMemory::kBufferSize) >> page_size_log2) / 64);
++    const uint64_t end = std::min(start + length, uint64_t(SharedMemory::kBufferSize));
++    if (start >= end) return;
++    const uint64_t first = start >> page_size_log2;
++    const uint64_t last = (end - 1) >> page_size_log2;
++    for (uint64_t page = first; page <= last;) {
++      const uint32_t word = uint32_t(page >> 6);
++      const uint32_t bit = uint32_t(page & 63);
++      const uint32_t count = uint32_t(std::min<uint64_t>(64 - bit, last - page + 1));
++      const uint64_t mask = (count == 64 ? UINT64_MAX : ((uint64_t(1) << count) - 1)) << bit;
++      if (!bits[word]) touched_words.push_back(word);
++      bits[word] |= mask;
++      page += count;
++    }
++  }
++
++  bool AnyPage(uint32_t page_first, uint32_t page_count) const {
++    if (all) return true;
++    if (bits.empty() || !page_count) return false;
++    const uint32_t last = page_first + page_count - 1;
++    for (uint32_t page = page_first; page <= last;) {
++      const uint32_t word = page >> 6;
++      const uint32_t bit = page & 63;
++      const uint32_t count = std::min<uint32_t>(64 - bit, last - page + 1);
++      const uint64_t mask = (count == 64 ? UINT64_MAX : ((uint64_t(1) << count) - 1)) << bit;
++      if (bits[word] & mask) return true;
++      page += count;
++    }
++    return false;
++  }
++
++  void Clear() {
++    for (uint32_t word : touched_words) bits[word] = 0;
++    touched_words.clear();
++    all = false;
++  }
++};
++CoD3SubmissionPages cod3_submission_pages;
++
++struct CoD3HoistedCopy {
++  VkBuffer source;
++  VkBuffer destination;
++  VkBufferCopy region;
++};
++std::vector<CoD3HoistedCopy> cod3_hoisted_copies;
++uint64_t cod3_hoisted_uploads = 0;
++uint64_t cod3_fallback_uploads = 0;
++uint64_t cod3_hoisted_bytes = 0;
++bool cod3_tracking_started = false;
++
++void CoD3MarkSharedMemoryRead(const std::pair<uint32_t, uint32_t>* ranges, size_t count) {
++  for (size_t i = 0; i < count; ++i) cod3_submission_pages.Mark(ranges[i].first, ranges[i].second);
++}
++
++}  // namespace
++
++// Records the uploads moved to this submission's start into the command
++// buffer before its deferred commands, and starts tracking the next submission.
++void CoD3FlushHoistedSharedMemoryUploads(VkCommandBuffer command_buffer,
++                                         const ui::vulkan::VulkanDevice::Functions& dfn) {
++  if (!cod3_hoisted_copies.empty()) {
++    VkMemoryBarrier barrier = {};
++    barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
++    barrier.srcAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
++    barrier.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
++    dfn.vkCmdPipelineBarrier(command_buffer, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
++                             VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &barrier, 0, nullptr, 0,
++                             nullptr);
++    std::vector<VkBufferCopy> regions;
++    for (size_t i = 0; i < cod3_hoisted_copies.size();) {
++      const CoD3HoistedCopy& first = cod3_hoisted_copies[i];
++      regions.clear();
++      size_t j = i;
++      for (; j < cod3_hoisted_copies.size() && cod3_hoisted_copies[j].source == first.source &&
++             cod3_hoisted_copies[j].destination == first.destination;
++           ++j) {
++        regions.push_back(cod3_hoisted_copies[j].region);
++      }
++      dfn.vkCmdCopyBuffer(command_buffer, first.source, first.destination,
++                          uint32_t(regions.size()), regions.data());
++      i = j;
++    }
++    barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
++    barrier.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
++    dfn.vkCmdPipelineBarrier(command_buffer, VK_PIPELINE_STAGE_TRANSFER_BIT,
++                             VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &barrier, 0, nullptr, 0,
++                             nullptr);
++    cod3_hoisted_copies.clear();
++  }
++  cod3_submission_pages.Clear();
++  if (!cod3_tracking_started && REXCVAR_GET(cod3_hoist_shared_memory_uploads)) {
++    g_shared_memory_read_hook = &CoD3MarkSharedMemoryRead;
++    cod3_tracking_started = true;
++    REXGPU_INFO("CoD3: moving untouched shared memory uploads to the submission start");
++  }
++}
++
++void CoD3ReportHoistedSharedMemoryUploads(uint64_t frames) {
++  if (!frames || !REXCVAR_GET(cod3_hoist_shared_memory_uploads)) return;
++  REXGPU_INFO("CoD3 shared memory uploads: {:.1f} moved to the submission start "
++              "({:.1f} KiB), {:.1f} in place per frame",
++              double(cod3_hoisted_uploads) / frames,
++              double(cod3_hoisted_bytes) / 1024.0 / frames,
++              double(cod3_fallback_uploads) / frames);
++  cod3_hoisted_uploads = 0;
++  cod3_fallback_uploads = 0;
++  cod3_hoisted_bytes = 0;
++}
++
+ VulkanSharedMemory::VulkanSharedMemory(VulkanCommandProcessor& command_processor,
+                                        memory::Memory& memory,
+                                        VkPipelineStageFlags guest_shader_pipeline_stages)
+@@ -205,6 +336,14 @@
+ void VulkanSharedMemory::Use(Usage usage, std::pair<uint32_t, uint32_t> written_range) {
+   written_range.first = std::min(written_range.first, kBufferSize);
+   written_range.second = std::min(written_range.second, kBufferSize - written_range.first);
++  if (usage != Usage::kRead) {
++    // A GPU write: later uploads of these pages must stay after it.
++    if (written_range.second) {
++      cod3_submission_pages.Mark(written_range.first, written_range.second);
++    } else {
++      cod3_submission_pages.all = true;
++    }
++  }
+   assert_true(usage != Usage::kRead || !written_range.second);
+   if (last_usage_ != usage || last_written_range_.second) {
+     VkPipelineStageFlags src_stage_mask, dst_stage_mask;
+@@ -301,6 +440,61 @@
+     start = Clock::now();
+   }
+ #endif
++  // Tracking starts at a submission boundary, so every read before an upload
++  // in the same submission has been recorded.
++  if (cod3_submission_pages.page_size_log2 != page_size_log2()) {
++    // Restart tracking at the next submission with this page size.
++    cod3_submission_pages.page_size_log2 = page_size_log2();
++    cod3_submission_pages.bits.clear();
++    cod3_submission_pages.touched_words.clear();
++    cod3_submission_pages.all = false;
++    cod3_tracking_started = false;
++  }
++  if (cod3_tracking_started) {
++    bool touched = false;
++    for (const auto& range : upload_page_ranges) {
++      if (cod3_submission_pages.AnyPage(range.first, range.second)) {
++        touched = true;
++        break;
++      }
++    }
++    if (!touched) {
++      const uint64_t submission = command_processor_.GetCurrentSubmission();
++      for (auto upload_range : upload_page_ranges) {
++        uint32_t upload_range_start = upload_range.first;
++        uint32_t upload_range_length = upload_range.second;
++        while (upload_range_length) {
++          VkBuffer upload_buffer;
++          VkDeviceSize upload_buffer_offset, upload_buffer_size;
++          uint8_t* upload_buffer_mapping = upload_buffer_pool_->RequestPartial(
++              submission, upload_range_length << page_size_log2(), size_t(1) << page_size_log2(),
++              upload_buffer, upload_buffer_offset, upload_buffer_size);
++          if (upload_buffer_mapping == nullptr) {
++            REXGPU_ERROR("Shared memory: Failed to get a Vulkan upload buffer");
++            return false;
++          }
++          MakeRangeValid(upload_range_start << page_size_log2(), uint32_t(upload_buffer_size),
++                         false);
++          std::memcpy(upload_buffer_mapping,
++                      memory().TranslatePhysical(upload_range_start << page_size_log2()),
++                      upload_buffer_size);
++          VkBufferCopy region;
++          region.srcOffset = upload_buffer_offset;
++          region.dstOffset = VkDeviceSize(upload_range_start << page_size_log2());
++          region.size = upload_buffer_size;
++          cod3_hoisted_copies.push_back({upload_buffer, buffer_, region});
++          cod3_submission_pages.Mark(region.dstOffset, region.size);
++          cod3_hoisted_bytes += upload_buffer_size;
++          const uint32_t upload_buffer_pages = uint32_t(upload_buffer_size >> page_size_log2());
++          upload_range_start += upload_buffer_pages;
++          upload_range_length -= upload_buffer_pages;
++        }
++      }
++      ++cod3_hoisted_uploads;
++      return true;
++    }
++    ++cod3_fallback_uploads;
++  }
+   // upload_page_ranges are sorted, use them to determine the range for the
+   // ordering barrier.
+   Use(Usage::kTransferDestination,

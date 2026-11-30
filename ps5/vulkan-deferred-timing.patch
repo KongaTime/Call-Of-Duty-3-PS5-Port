@@ -1,0 +1,25 @@
+--- deferred_command_buffer.cpp
++++ deferred_command_buffer.cpp
+@@ -22,6 +22,10 @@
+ 
+ namespace rex::graphics::vulkan {
+ 
++#if REX_PLATFORM_PS5
++void RecordCoD3GpuMarker(VkCommandBuffer command_buffer, uint32_t marker);
++#endif
++
+ DeferredCommandBuffer::DeferredCommandBuffer(const VulkanCommandProcessor& command_processor,
+                                              size_t initial_size)
+     : command_processor_(command_processor) {
+@@ -47,6 +51,11 @@
+     stream_remaining -= kCommandHeaderSizeElements;
+ 
+     switch (header.command) {
++#if REX_PLATFORM_PS5
++      case Command::kCoD3GpuMarker:
++        RecordCoD3GpuMarker(command_buffer, *reinterpret_cast<const uint32_t*>(stream));
++        break;
++#endif
+       case Command::kVkBeginRenderPass: {
+         auto& args = *reinterpret_cast<const ArgsVkBeginRenderPass*>(stream);
+         size_t offset_bytes = sizeof(ArgsVkBeginRenderPass);

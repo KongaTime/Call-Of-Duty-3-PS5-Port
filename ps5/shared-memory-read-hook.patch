@@ -1,0 +1,45 @@
+--- shared_memory.cpp
++++ shared_memory.cpp
+@@ -405,6 +405,12 @@
+   watch_range_first_free_ = range;
+ }
+ 
++// Called with the ranges of every request after its uploads, and with every
++// range found resident, so a renderer can tell which pages the work recorded
++// so far may read.
++void (*g_shared_memory_read_hook)(const std::pair<uint32_t, uint32_t>* ranges,
++                                  size_t count) = nullptr;
++
+ bool SharedMemory::RequestRanges(const std::pair<uint32_t, uint32_t>* ranges, size_t count) {
+   if (ranges == nullptr || !count) {
+     return true;
+@@ -480,6 +486,13 @@
+     merged_ranges = merged_storage;
+   }
+ 
++  struct ReadHookOnExit {
++    std::span<const std::pair<uint32_t, uint32_t>> ranges;
++    ~ReadHookOnExit() {
++      if (g_shared_memory_read_hook) g_shared_memory_read_hook(ranges.data(), ranges.size());
++    }
++  } read_hook_on_exit{merged_ranges};
++
+   for (const std::pair<uint32_t, uint32_t>& range : merged_ranges) {
+     if (!EnsureHostGpuMemoryAllocated(range.first, range.second)) {
+       return false;
+@@ -619,7 +632,14 @@
+     }
+   }
+   auto lock = global_critical_region_.Acquire();
+-  return IsRangeValid(start, length);
++  if (!IsRangeValid(start, length)) {
++    return false;
++  }
++  if (g_shared_memory_read_hook) {
++    const std::pair<uint32_t, uint32_t> range(start, length);
++    g_shared_memory_read_hook(&range, 1);
++  }
++  return true;
+ }
+ #endif
+ 

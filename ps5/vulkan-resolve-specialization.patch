@@ -1,0 +1,299 @@
+--- render_target_cache.cpp
++++ render_target_cache.cpp
+@@ -36,6 +36,17 @@
+ #include <rex/logging.h>
+ #include <rex/math.h>
+ #include <rex/ui/vulkan/util.h>
++
++#if REX_PLATFORM_PS5
++#include "cod3_resolve_shaders.h"
++REXCVAR_DECLARE(bool, cod3_profile_submit);
++REXCVAR_DEFINE_BOOL(cod3_direct_color_resolve, true, "CoD3",
++                    "Resolve single-owner 4x RGBA8 attachments directly to tiled textures")
++    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
++REXCVAR_DEFINE_BOOL(cod3_specialized_resolve, true, "CoD3",
++                    "Use Vulkan resolve shaders specialized for 4x internal scaling")
++    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
++#endif
+ 
+ REXCVAR_DEFINE_STRING(render_target_path_vulkan, "", "GPU/Vulkan",
+                       "Vulkan render target implementation path")
+@@ -614,6 +625,16 @@
+                                         &direct_resolve_pipeline_layout_depth_);
+ 
+   // Resolve copy pipelines.
++#if REX_PLATFORM_PS5
++  static_assert(sizeof(cod3_resolve::shaders) / sizeof(cod3_resolve::Shader) ==
++                size_t(draw_util::ResolveCopyShaderIndex::kCount));
++  const bool specialize_resolves =
++      draw_resolution_scale_x() == 4 && draw_resolution_scale_y() == 4 &&
++      REXCVAR_GET(cod3_specialized_resolve);
++  if (specialize_resolves) {
++    REXGPU_INFO("CoD3: using resolve copy shaders specialized for 4x scaling");
++  }
++#endif
+   for (size_t i = 0; i < size_t(draw_util::ResolveCopyShaderIndex::kCount); ++i) {
+     const draw_util::ResolveCopyShaderInfo& resolve_copy_shader_info =
+         draw_util::resolve_copy_shader_info[i];
+@@ -621,12 +642,25 @@
+     // Somewhat verification whether resolve_copy_shaders_ is up to date.
+     assert_true(resolve_copy_shader_code.unscaled && resolve_copy_shader_code.unscaled_size_bytes &&
+                 resolve_copy_shader_code.scaled && resolve_copy_shader_code.scaled_size_bytes);
+-    VkPipeline resolve_copy_pipeline = ui::vulkan::util::CreateComputePipeline(
+-        vulkan_device, resolve_copy_pipeline_layout_,
+-        draw_resolution_scaled ? resolve_copy_shader_code.scaled
+-                               : resolve_copy_shader_code.unscaled,
+-        draw_resolution_scaled ? resolve_copy_shader_code.scaled_size_bytes
+-                               : resolve_copy_shader_code.unscaled_size_bytes);
++    VkPipeline resolve_copy_pipeline = VK_NULL_HANDLE;
++#if REX_PLATFORM_PS5
++    if (specialize_resolves) {
++      const auto& shader = cod3_resolve::shaders[i];
++      resolve_copy_pipeline = ui::vulkan::util::CreateComputePipeline(
++          vulkan_device, resolve_copy_pipeline_layout_, shader.words, shader.size);
++      if (resolve_copy_pipeline == VK_NULL_HANDLE) {
++        REXGPU_WARN("CoD3: using the generic resolve shader for {}", resolve_copy_shader_info.debug_name);
++      }
++    }
++#endif
++    if (resolve_copy_pipeline == VK_NULL_HANDLE) {
++      resolve_copy_pipeline = ui::vulkan::util::CreateComputePipeline(
++          vulkan_device, resolve_copy_pipeline_layout_,
++          draw_resolution_scaled ? resolve_copy_shader_code.scaled
++                                 : resolve_copy_shader_code.unscaled,
++          draw_resolution_scaled ? resolve_copy_shader_code.scaled_size_bytes
++                                 : resolve_copy_shader_code.unscaled_size_bytes);
++    }
+     if (resolve_copy_pipeline == VK_NULL_HANDLE) {
+       REXGPU_ERROR(
+           "VulkanRenderTargetCache: Failed to create the resolve copy "
+@@ -1160,10 +1194,76 @@
+                                    copy_shader_constants, copy_group_count_x, copy_group_count_y);
+     assert_true(copy_group_count_x && copy_group_count_y);
+     if (copy_shader != draw_util::ResolveCopyShaderIndex::kUnknown) {
++#if REX_PLATFORM_PS5
++      if (REXCVAR_GET(cod3_profile_submit)) {
++        using Layout = std::array<uint32_t, 7>;
++        static thread_local std::array<Layout, 32> reported{};
++        static thread_local size_t reported_count = 0;
++        const bool depth = resolve_info.IsCopyingDepth();
++        const auto edram = depth ? resolve_info.depth_edram_info : resolve_info.color_edram_info;
++        const Layout layout{uint32_t(copy_shader), uint32_t(depth), uint32_t(edram.msaa_samples),
++                            edram.format, uint32_t(resolve_info.copy_dest_info.copy_dest_format),
++                            resolve_info.coordinate_info.width_div_8 * 8u,
++                            resolve_info.height_div_8 * 8u};
++        if (reported_count < reported.size() &&
++            std::find(reported.begin(), reported.begin() + reported_count, layout) ==
++                reported.begin() + reported_count) {
++          reported[reported_count++] = layout;
++          REXGPU_INFO("CoD3 resolve layout: shader {}, depth {}, MSAA {}, src {}, dst {}, {}x{}",
++                      layout[0], layout[1], layout[2], layout[3], layout[4], layout[5], layout[6]);
++        }
++      }
++#endif
+       const draw_util::ResolveCopyShaderInfo& copy_shader_info =
+           draw_util::resolve_copy_shader_info[size_t(copy_shader)];
+-      bool direct_resolved = false;
++#if REX_PLATFORM_PS5
++      VulkanRenderTarget* direct_color_source = nullptr;
++      VkPipeline direct_color_pipeline = VK_NULL_HANDLE;
++#endif
+       if (GetPath() == Path::kHostRenderTargets) {
++        uint32_t dump_base;
++        uint32_t dump_row_length_used;
++        uint32_t dump_rows;
++        uint32_t dump_pitch;
++        resolve_info.GetCopyEdramTileSpan(dump_base, dump_row_length_used, dump_rows, dump_pitch);
++#if REX_PLATFORM_PS5
++        const auto color_info = resolve_info.color_edram_info;
++        if (REXCVAR_GET(cod3_direct_color_resolve) && direct_resolve_pipeline_layout_color_ &&
++            draw_resolution_scale_x() == 4 && draw_resolution_scale_y() == 4 &&
++            !resolve_info.IsCopyingDepth() &&
++            color_info.format == uint32_t(xenos::ColorRenderTargetFormat::k_8_8_8_8) &&
++            color_info.msaa_samples <= xenos::MsaaSamples::k2X &&
++            (copy_shader == draw_util::ResolveCopyShaderIndex::kFast32bpp1x2xMSAA ||
++             copy_shader == draw_util::ResolveCopyShaderIndex::kFull32bpp) &&
++            dump_rows && dump_row_length_used &&
++            dump_base + (dump_rows - 1) * dump_pitch + dump_row_length_used <=
++                xenos::kEdramTileCount) {
++          GetResolveCopyRectanglesToDump(dump_base, dump_row_length_used, dump_rows, dump_pitch,
++                                         dump_rectangles_);
++          if (dump_rectangles_.size() == 1) {
++            const auto& rect = dump_rectangles_.front();
++            auto* candidate = static_cast<VulkanRenderTarget*>(rect.render_target);
++            const auto key = candidate->key();
++            if (rect.row_first == 0 && rect.rows == dump_rows && rect.row_first_start == 0 &&
++                rect.row_last_end == dump_row_length_used && key.base_tiles == color_info.base_tiles &&
++                key.GetPitchTiles() == dump_pitch && !key.is_depth &&
++                key.resource_format == color_info.format && key.msaa_samples == color_info.msaa_samples) {
++              DirectResolvePipelineKey pipeline_key;
++              pipeline_key.dump_pipeline_key.is_depth = false;
++              pipeline_key.dump_pipeline_key.resource_format = key.resource_format;
++              pipeline_key.dump_pipeline_key.msaa_samples = key.msaa_samples;
++              pipeline_key.copy_shader = copy_shader;
++              pipeline_key.draw_resolution_scaled = true;
++              direct_color_pipeline = GetDirectResolvePipeline(pipeline_key);
++              if (direct_color_pipeline) {
++                direct_color_source = candidate;
++              }
++            }
++          }
++        }
++        if (!direct_color_source) {
++#else
++        bool direct_resolved = false;
+         if (REXCVAR_GET(direct_host_resolve)) {
+           direct_resolved =
+               TryResolveCopyDirectly(resolve_info, copy_shader, draw_resolution_scaled);
+@@ -1174,17 +1274,23 @@
+           }
+         }
+         if (!direct_resolved) {
+-          // Dump the current contents of the render targets owning the affected
+-          // range to edram_buffer_.
+-          uint32_t dump_base;
+-          uint32_t dump_row_length_used;
+-          uint32_t dump_rows;
+-          uint32_t dump_pitch;
+-          resolve_info.GetCopyEdramTileSpan(dump_base, dump_row_length_used, dump_rows, dump_pitch);
++#endif
++#if REX_PLATFORM_PS5
++          const bool profile_dump = REXCVAR_GET(cod3_profile_submit);
++          if (profile_dump) {
++            command_buffer.CmdCoD3GpuMarker(DeferredCommandBuffer::CoD3GpuPhase::kResolveDump, true);
++          }
++#endif
++          // Stage the affected tiles for the general-purpose resolve.
+           if (!DumpRenderTargets(dump_base, dump_row_length_used, dump_rows, dump_pitch)) {
+             REXGPU_ERROR("VulkanRenderTargetCache: Failed to dump host render targets for resolve");
+             return false;
+           }
++#if REX_PLATFORM_PS5
++          if (profile_dump) {
++            command_buffer.CmdCoD3GpuMarker(DeferredCommandBuffer::CoD3GpuPhase::kResolveDump, false);
++          }
++#endif
+         }
+       }
+ 
+@@ -1259,31 +1365,68 @@
+                               std::pair<uint32_t, uint32_t>(uint32_t(copy_dest_use_start),
+                                                             uint32_t(copy_dest_use_length)));
+           }
+-          UseEdramBuffer(EdramBufferUsage::kComputeRead);
+-          command_processor_.BindExternalComputePipeline(
+-              resolve_copy_pipelines_[size_t(copy_shader)]);
+-          VkDescriptorSet descriptor_sets[kResolveCopyDescriptorSetCount] = {};
+-          descriptor_sets[kResolveCopyDescriptorSetEdram] = edram_storage_buffer_descriptor_set_;
+-          descriptor_sets[kResolveCopyDescriptorSetDest] = descriptor_set_dest;
+-          command_buffer.CmdVkBindDescriptorSets(
+-              VK_PIPELINE_BIND_POINT_COMPUTE, resolve_copy_pipeline_layout_, 0,
+-              uint32_t(rex::countof(descriptor_sets)), descriptor_sets, 0, nullptr);
+-          if (draw_resolution_scaled) {
++#if REX_PLATFORM_PS5
++          if (direct_color_source) {
++            auto& source = *direct_color_source;
++            command_processor_.PushImageMemoryBarrier(
++                source.image(), ui::vulkan::util::InitializeSubresourceRange(VK_IMAGE_ASPECT_COLOR_BIT),
++                source.current_stage_mask(), VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
++                source.current_access_mask(), VK_ACCESS_SHADER_READ_BIT, source.current_layout(),
++                VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
++            source.SetUsage(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT,
++                            VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
++            command_processor_.BindExternalComputePipeline(direct_color_pipeline);
++            const VkDescriptorSet descriptor_sets[] = {descriptor_set_dest,
++                                                       source.GetDescriptorSetTransferSource()};
++            command_buffer.CmdVkBindDescriptorSets(
++                VK_PIPELINE_BIND_POINT_COMPUTE, direct_resolve_pipeline_layout_color_, 0,
++                uint32_t(rex::countof(descriptor_sets)), descriptor_sets, 0, nullptr);
+             command_buffer.CmdVkPushConstants(
+-                resolve_copy_pipeline_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0,
++                direct_resolve_pipeline_layout_color_, VK_SHADER_STAGE_COMPUTE_BIT, 0,
+                 sizeof(copy_shader_constants.dest_relative), &copy_shader_constants.dest_relative);
+-          } else {
+-            // TODO(Triang3l): Proper dest_base in case of one 512 MB shared
+-            // memory binding, or multiple shared memory bindings in case of
+-            // splitting due to maxStorageBufferRange overflow.
+-            copy_shader_constants.dest_base -=
+-                uint32_t(write_descriptor_set_dest_buffer_info.offset);
+-            command_buffer.CmdVkPushConstants(
+-                resolve_copy_pipeline_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0,
+-                sizeof(copy_shader_constants), &copy_shader_constants);
++          } else
++#endif
++          {
++            UseEdramBuffer(EdramBufferUsage::kComputeRead);
++            command_processor_.BindExternalComputePipeline(
++                resolve_copy_pipelines_[size_t(copy_shader)]);
++            VkDescriptorSet descriptor_sets[kResolveCopyDescriptorSetCount] = {};
++            descriptor_sets[kResolveCopyDescriptorSetEdram] = edram_storage_buffer_descriptor_set_;
++            descriptor_sets[kResolveCopyDescriptorSetDest] = descriptor_set_dest;
++            command_buffer.CmdVkBindDescriptorSets(
++                VK_PIPELINE_BIND_POINT_COMPUTE, resolve_copy_pipeline_layout_, 0,
++                uint32_t(rex::countof(descriptor_sets)), descriptor_sets, 0, nullptr);
++            if (draw_resolution_scaled) {
++              command_buffer.CmdVkPushConstants(
++                  resolve_copy_pipeline_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0,
++                  sizeof(copy_shader_constants.dest_relative), &copy_shader_constants.dest_relative);
++            } else {
++              // TODO(Triang3l): Proper dest_base in case of one 512 MB shared
++              // memory binding, or multiple shared memory bindings in case of
++              // splitting due to maxStorageBufferRange overflow.
++              copy_shader_constants.dest_base -=
++                  uint32_t(write_descriptor_set_dest_buffer_info.offset);
++              command_buffer.CmdVkPushConstants(
++                  resolve_copy_pipeline_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0,
++                  sizeof(copy_shader_constants), &copy_shader_constants);
++            }
+           }
++#if REX_PLATFORM_PS5
++          const bool profile_copy = REXCVAR_GET(cod3_profile_submit);
++          const auto copy_phase = resolve_info.IsCopyingDepth()
++                                      ? DeferredCommandBuffer::CoD3GpuPhase::kResolveDepthCopy
++                                      : DeferredCommandBuffer::CoD3GpuPhase::kResolveColorCopy;
++          if (profile_copy) {
++            command_buffer.CmdCoD3GpuMarker(copy_phase, true);
++          }
++#endif
+           command_processor_.SubmitBarriers(true);
+           command_buffer.CmdVkDispatch(copy_group_count_x, copy_group_count_y, 1);
++#if REX_PLATFORM_PS5
++          if (profile_copy) {
++            command_buffer.CmdCoD3GpuMarker(copy_phase, false);
++          }
++#endif
+ 
+           // Invalidate textures and mark the range as scaled if needed.
+           texture_cache.MarkRangeAsResolved(resolve_info.copy_dest_extent_start,
+@@ -5960,13 +6103,28 @@
+     return pipeline_it->second;
+   }
+   VkPipeline pipeline = VK_NULL_HANDLE;
+-  // Until dedicated direct host RT -> shared memory shaders are added, reuse
+-  // the resolve copy pipelines to keep all resolve shader modes wired for the
+-  // direct preflight path.
++#if REX_PLATFORM_PS5
++  static_assert(xenos::kEdramTileWidthSamples * 4 == 320 &&
++                xenos::kEdramTileHeightSamples * 4 == 64 &&
++                xenos::kEdramBaseTilesBits == 11 && xenos::kEdramPitchTilesBits == 10 &&
++                xenos::kMsaaSamplesBits == 2);
++  const size_t shader_family =
++      key.copy_shader == draw_util::ResolveCopyShaderIndex::kFull32bpp ? 3 : 0;
++  const size_t sample_variant = key.dump_pipeline_key.msaa_samples == xenos::MsaaSamples::k1X
++                                    ? 0 : (msaa_2x_attachments_supported_ ? 1 : 2);
++  const auto& shader = cod3_resolve::direct_color_shaders[shader_family + sample_variant];
++  pipeline = ui::vulkan::util::CreateComputePipeline(
++      command_processor_.GetVulkanDevice(), direct_resolve_pipeline_layout_color_,
++      shader.words, shader.size);
++  REXGPU_INFO("CoD3 direct color resolve: shader {}, MSAA {}, pipeline {}",
++              uint32_t(key.copy_shader), uint32_t(key.dump_pipeline_key.msaa_samples),
++              pipeline ? "ready" : "unavailable");
++#else
+   size_t copy_shader_index = size_t(key.copy_shader);
+   if (copy_shader_index < size_t(draw_util::ResolveCopyShaderIndex::kCount)) {
+     pipeline = resolve_copy_pipelines_[copy_shader_index];
+   }
++#endif
+   direct_resolve_pipelines_.emplace(key, pipeline);
+   return pipeline;
+ }
