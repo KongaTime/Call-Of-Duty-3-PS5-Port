@@ -21,6 +21,7 @@
 
 #if REX_PLATFORM_PS5
 #include "launcher.h"
+#include "cod3_toast.h"
 #include <imgui.h>
 #include <rex/ui/windowed_app_context.h>
 #endif
@@ -97,6 +98,8 @@ struct Cod3Relaunch {
     return relaunch;
   }
 };
+
+REXCVAR_DECLARE(bool, cod3_preview_achievement);
 
 class Cod3App : public rex::ReXApp {
  public:
@@ -306,6 +309,20 @@ class Cod3App : public rex::ReXApp {
 #if REX_PLATFORM_PS5
   void OnConfigureFonts(ImFontAtlas* atlas) override {
     launcher_font_ = atlas->AddFontFromFileTTF("/app0/launcher-font.ttf", 56.0f);
+  }
+
+  // Achievement popups in the game's own style, with their own cue.
+  std::unique_ptr<rex::ui::AchievementNotificationDialog> CreateAchievementNotificationDialog()
+      override {
+    if (!imgui_drawer() || !immediate_drawer() || !runtime()) return nullptr;
+    REXLOG_INFO("CoD3: achievement popup ready");
+    auto popup = std::make_unique<cod3::AchievementPopup>(imgui_drawer(), immediate_drawer(),
+                                                         runtime(), launcher_font_);
+    if (REXCVAR_GET(cod3_preview_achievement)) {
+      const auto list = achievements().ListAchievements();
+      if (!list.empty()) popup->Push({list.front(), 0});
+    }
+    return popup;
   }
 
   void OnPostLaunchModule(rex::system::XThread*) override { launcher_.reset(); }
